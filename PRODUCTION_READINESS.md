@@ -207,9 +207,10 @@ paths and commands. A clean install no longer depends on the casino workspace. T
 installation. Oxlint and oxfmt replace ESLint and Prettier.
 
 The CI workflow builds the contract and daemon, runs both unit suites, checks types/lint/format and service files,
-then runs the LocalNet suite. A separate manual workflow deploys an immutable TestNet app using protected
-environment secrets. Upstreaming should replace the existing repository's `projects/` layout with this root rather
-than layering this package under it.
+then runs the LocalNet suite. Merging to `release` runs the same checks, then deploys and verifies an immutable TestNet
+app (see [TestNet releases](README.md#testnet-releases)). The workflow's commands have been rehearsed against LocalNet;
+it has not yet run on GitHub or deployed to TestNet. Upstreaming should replace the existing repository's `projects/`
+layout with this root rather than layering this package under it.
 
 The package name no longer uses the casino namespace and the package remains private. No license has been selected;
 add the chosen LICENSE and matching package metadata before describing the project as a licensed reusable release.

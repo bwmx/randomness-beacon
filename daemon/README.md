@@ -208,6 +208,18 @@ truncating (`: > daemon.log`) rather than moving it.
 Also monitor service/process availability externally: a stopped process cannot report its own failure. Health
 checks occur once per block and may be delayed by RPC retries/backoff; these logs are not an uptime guarantee.
 
+## Moving to a new beacon
+
+A changed contract gets a new app ID; the old app stays live and unchanged. To move without stranding requests:
+
+1. Start a second daemon with `BEACON_APP_ID` set to the new app. Leave the old daemon running.
+2. Point the requester apps at the new app ID.
+3. Wait until the old beacon's `totalPendingRequests` is 0, then stop the old daemon.
+
+If both beacons use the same VRF key, they produce the same output for the same round. Proving a round on one beacon
+therefore reveals its output for the other. Keep both daemons healthy during the move, or give the new beacon its own
+key.
+
 ## Compatibility and remaining limitations
 
 Use the daemon with the updated beacon and requester apps as one coordinated deployment. `cancelRequest` now

@@ -229,15 +229,31 @@ cp .env.example .env
 pnpm run deploy:ci
 ```
 
-The deployer must be funded; it becomes manager and pauser. A newly created beacon receives 1 ALGO from it.
-Deployment lookup uses Indexer and is idempotent by creator/app name. The deployer checks the resulting app's public
+The deployer must be funded; it becomes manager and pauser. It tops the beacon up to 1 ALGO, so rerunning a deployment
+whose funding payment failed repairs it. Deployment lookup uses Indexer and is idempotent by creator/app name
+(`BEACON_APP_NAME`, default `RandomnessBeacon`). The deployer waits for Indexer to catch up with algod and stops if it
+still can't see the creator's newest app, rather than create a duplicate. The deployer checks the resulting app's public
 key and numeric settings against the requested configuration. A mismatch, deployment error, or unknown contract
 name makes `deploy:ci` exit nonzero. Changing creation arguments alone does not reconfigure an existing app: use
 its original settings or deploy a new beacon. The configuration check happens after deployment and does not roll
 back a code update that already succeeded.
 
-The manual `Deploy TestNet` GitHub Actions workflow performs the same immutable TestNet deployment using the
-`contract-testnet` environment's `DEPLOYER_MNEMONIC` and `VRF_KEYPAIR_PUBLIC_KEY` secrets. It does not start a daemon.
+Optional safety checks: `EXPECTED_GENESIS_HASH` and `DEPLOYER_ADDRESS` stop a deployment aimed at the wrong network or
+signed by the wrong account. `DEPLOY_IMMUTABLE=true` makes a LocalNet deployment behave like a TestNet one.
+
+### TestNet releases
+
+Pushing or merging to `release` runs the full CI suite on that commit, plans the release, deploys to TestNet, and then
+verifies the deployed app against the tested build. Settings are in [`deployments/testnet.env`](deployments/testnet.env);
+the only secret is the `contract-testnet` environment's `DEPLOYER_MNEMONIC`.
+
+- **The compiled program changed:** a new immutable app is created with a **new app ID**, and a GitHub pre-release
+  `testnet-app-<ID>` records its commit, ABI and client. The old app stays live. Follow
+  [Moving to a new beacon](daemon/README.md#moving-to-a-new-beacon).
+- **It did not change:** nothing is deployed.
+
+Pull requests to `release` show which of the two will happen in the `plan` job's summary. The workflow does not start a
+daemon. First-time setup and failure recovery are in the [TestNet release runbook](TESTNET_RELEASE_PLAN.md).
 See [daemon setup](daemon/README.md) to operate one.
 
 ## Remaining limitations
