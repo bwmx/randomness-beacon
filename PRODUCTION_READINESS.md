@@ -20,9 +20,12 @@ a production-ready verdict. Upstreaming a clearly marked development version is 
   target (roughly 9% of possible remainders), it ran out of budget. The target is now 5,810, which adds no op-up to
   the daemon's groups. This changes the approval program, so existing immutable deployments keep the old behavior.
 - **Fixed: slow confirmation.** The daemon looked up every grouped transaction's confirmation twice, half of them
-  serially. It now confirms a group once.
+  serially. It now confirms a group once. See [BENCHMARKS.md](BENCHMARKS.md) for current figures.
 - **Fixed: failing apps delayed proofs.** Each failing requester app on a round cost one more simulation before the
   proof was sent. The daemon now sends the proof alone after two failed attempts to deliver requests with it.
+
+LocalNet now covers a full 128-request round, competing daemons, and the error paths that had no test. Behavior at real
+block times and under network congestion is still not exercised.
 
 ### Round proofs, keepers, and per-request randomness (2026-10-04)
 

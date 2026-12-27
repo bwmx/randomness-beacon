@@ -266,6 +266,10 @@ algokit localnet start
 pnpm run test:e2e
 ```
 
+`pnpm run bench` measures on-chain costs and daemon delivery on LocalNet and writes them to
+[BENCHMARKS.md](BENCHMARKS.md). The end-to-end suite asserts the on-chain costs, so a regression fails CI. Its files
+run one at a time because they share one LocalNet whose every transaction makes a block.
+
 Vitest discovery is scoped to `smart_contracts`; the daemon uses its separate `node:test` command. Some contract
 unit tests still mock `vrfVerify` and duplicate creation logic. The LocalNet suite exercises the real AVM, including
 invalid proofs, cancellation authorization, closed-account settlement, example payment/callback rejection, and claims.
@@ -276,6 +280,9 @@ a rejecting callback remains pending, then verifies fulfillment after restart an
 health logs for low balance, capacity, and aging requests, continued relaying after manager renunciation, and a
 watcher with the key plus a keeper without it.
 It does not use the casino's deployment configuration.
-The deliberately rejecting contract under `test-fixtures` is for LocalNet tests only, never a real requester.
+`scenarios.e2e.spec.ts` covers creation limits, `createRequest` input checks, app deletion, updating an updatable
+beacon with requests pending, partial cancellation on a shared round, proofs for every leftover group budget, and
+daemons under load: a full 128-request round, failing and heavy callbacks, two competing daemons, and a slow algod.
+The contracts under `test-fixtures` are for LocalNet tests only, never real requesters.
 The casino monorepo has separate integration checks for its completion/expiry and exact refund accounting; old
 immutable casino deployments must be replaced to use this version.
