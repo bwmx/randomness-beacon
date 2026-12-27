@@ -9,6 +9,9 @@ export const MAX_SEED_AGE = 1001n - PROOF_VALIDITY_WINDOW
 /** Transactions per group (protocol limit); a proof's group carries up to 15 of its round's fulfillments. */
 export const MAX_GROUP_SIZE = 16
 
+/** Attempts to deliver requests in the proof's own group before sending the proof alone. */
+export const MAX_DELIVERING_PROOF_ATTEMPTS = 2
+
 /**
  * Whether the seed of `round` can be proven now, given the last committed round: from the moment the round is
  * committed (age 0) until it leaves the AVM's readable window. Cancellation eligibility does not prevent it.

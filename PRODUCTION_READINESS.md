@@ -13,6 +13,17 @@ a production-ready verdict. Upstreaming a clearly marked development version is 
 
 ## Findings, in priority order
 
+### Load, budget, and daemon latency (2026-12-27)
+
+- **Fixed: a valid proof could fail in some groups.** `submitProof` topped its budget up to 5,710 opcodes, but spends
+  about 70 besides the 5,700 of `vrf_verify`. When the rest of the group left the pool within about 65 opcodes of that
+  target (roughly 9% of possible remainders), it ran out of budget. The target is now 5,810, which adds no op-up to
+  the daemon's groups. This changes the approval program, so existing immutable deployments keep the old behavior.
+- **Fixed: slow confirmation.** The daemon looked up every grouped transaction's confirmation twice, half of them
+  serially. It now confirms a group once.
+- **Fixed: failing apps delayed proofs.** Each failing requester app on a round cost one more simulation before the
+  proof was sent. The daemon now sends the proof alone after two failed attempts to deliver requests with it.
+
 ### Round proofs, keepers, and per-request randomness (2026-10-04)
 
 `completeRequest` is split into `submitProof(round, proof)`, which verifies one proof per round and stores the

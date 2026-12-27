@@ -65,7 +65,7 @@ IDs; do not update a live beacon underneath old requesters.
 2. Once the target round is committed, any relayer calls `submitProof(round, proof)` with an 80-byte proof of its
    seed. It rejects rounds without pending requests and rounds already proven, verifies the proof, stores the
    round's VRF output, increments the global `totalProofs`, reimburses the sender what proving cost, and emits
-   `RoundProven`. Verification uses about 5,800 opcodes of pooled budget. The beacon creates only the op-up calls
+   `RoundProven`. Verification uses about 5,900 opcodes of pooled budget. The beacon creates only the op-up calls
    the group still lacks (up to 8), and pays `(2 + op-ups) × minimum fee`, never more than the round prepaid.
    Grouping the proof ahead of its round's fulfillments lends it their budget: each one saves an op-up, and 8 or
    more save them all. A second `submitProof` in the same group can run out of budget, so put one per group.

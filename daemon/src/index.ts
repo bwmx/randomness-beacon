@@ -1,14 +1,23 @@
-import { AlgorandClient, microAlgo } from '@algorandfoundation/algokit-utils'
+import { AlgorandClient, microAlgo, prepareGroupForSending } from '@algorandfoundation/algokit-utils'
 import { init as initVrf, prove } from '@bwmx/algorand-vrf-utils-ts'
-import { makeBasicAccountTransactionSigner } from 'algosdk'
+import { makeBasicAccountTransactionSigner, waitForConfirmation } from 'algosdk'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { RandomnessBeaconClient, RandomnessRequest, RoundState } from './clients/RandomnessBeaconClient'
 import { loadConfig } from './config'
 import logger, { describe, errorCode, failedIndex } from './logger'
-import { canProve, chunk, MAX_GROUP_SIZE, MAX_SEED_AGE, PROOF_VALIDITY_WINDOW, retryDelay, roundsToCheck } from './plan'
+import {
+  canProve,
+  chunk,
+  MAX_DELIVERING_PROOF_ATTEMPTS,
+  MAX_GROUP_SIZE,
+  MAX_SEED_AGE,
+  PROOF_VALIDITY_WINDOW,
+  retryDelay,
+  roundsToCheck,
+} from './plan'
 
 const LOW_BALANCE = microAlgo(100_000)
-const SEND = { populateAppCallResources: true, coverAppCallInnerTransactionFees: true, suppressLog: true }
+const SEND = { populateAppCallResources: true, coverAppCallInnerTransactionFees: true }
 const REQUESTS_PREFIX = Buffer.from('requests')
 const isProven = (state?: RoundState) => !!state?.output.some((byte) => byte !== 0)
 /** A box deleted between listing and reading it (fulfilled or cancelled meanwhile) reads as absent. */
@@ -104,30 +113,45 @@ async function main(signal: AbortSignal) {
     logger.info({ ...requestContext(pending, lastRound), txId, confirmedRound }, 'Request completed')
   }
 
-  async function fulfill(pending: Pending, lastRound: bigint) {
-    try {
-      const result = await beacon.send.fulfillRequest({ ...fulfillCall(pending), ...SEND })
-      completed(pending, lastRound, result.txIds[0], result.confirmation.confirmedRound)
-    } catch (err) {
-      failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
-    }
+  /**
+   * Sends a group whose transactions may pay up to `maxFees`, in order. A group confirms atomically, so this looks up
+   * one confirmation; algokit's own send looks up every transaction's twice, half of them one after another.
+   */
+  async function send(
+    group: Pick<ReturnType<typeof beacon.newGroup>, 'composer'>,
+    maxFees: ReturnType<typeof microAlgo>[],
+  ) {
+    const { atc, transactions } = await (await group.composer()).build()
+    const suggestedParams = await algorand.getSuggestedParams()
+    const context = { maxFees: new Map(maxFees.entries()), suggestedParams }
+    const prepared = await prepareGroupForSending(atc, algod, SEND, context)
+    const txIds = await prepared.submit(algod)
+    const rounds = Number(transactions[0].txn.lastValid - BigInt(suggestedParams.firstValid)) + 1
+    const { confirmedRound } = await waitForConfirmation(algod, txIds[0], rounds)
+    return { txIds, confirmedRound }
   }
 
   /** Fulfills up to 16 requests in one group; one failing callback fails the group, so then each is sent alone. */
-  async function fulfillBatch(batch: Pending[], lastRound: bigint) {
-    if (batch.length > 1) {
-      const group = beacon.newGroup()
-      for (const pending of batch) group.fulfillRequest(fulfillCall(pending))
-      try {
-        const { txIds, confirmations } = await group.send(SEND)
-        batch.forEach((pending, i) => completed(pending, lastRound, txIds[i], confirmations[i].confirmedRound))
+  async function fulfillBatch(batch: Pending[], lastRound: bigint): Promise<void> {
+    const calls = batch.map(fulfillCall)
+    const group = beacon.newGroup()
+    for (const call of calls) group.fulfillRequest(call)
+    try {
+      const sent = await send(
+        group,
+        calls.map(({ maxFee }) => maxFee),
+      )
+      batch.forEach((pending, i) => completed(pending, lastRound, sent.txIds[i], sent.confirmedRound))
+    } catch (err) {
+      if (batch.length === 1) {
+        const [pending] = batch
+        failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
         return
-      } catch (err) {
-        const requestIds = batch.map(([id]) => id)
-        logger.debug({ requestIds, lastRound, error: describe(err) }, 'Grouped fulfillment failed; sending each alone')
       }
+      const requestIds = batch.map(([id]) => id)
+      logger.debug({ requestIds, lastRound, error: describe(err) }, 'Grouped fulfillment failed; sending each alone')
+      await Promise.all(batch.map((pending) => fulfillBatch([pending], lastRound)))
     }
-    await Promise.all(batch.map((pending) => fulfill(pending, lastRound)))
   }
 
   async function submitProof(round: bigint, waiting: Pending[], lastRound: bigint) {
@@ -145,28 +169,27 @@ async function main(signal: AbortSignal) {
         validityWindow: PROOF_VALIDITY_WINDOW,
       }
       // Deliver in the proof's own block. One failing callback fails the whole group: simulation names it, so retry
-      // without its app's requests (they likely fail alike), or else send the proof alone. Whatever is not
-      // delivered with the proof is sent as soon as it confirms.
+      // without its app's requests (they likely fail alike), then send the proof alone, so that failing apps cannot
+      // hold it back one by one. Whatever is not delivered with the proof is sent as soon as it confirms.
       let batch = fulfills ? waiting.slice(0, MAX_GROUP_SIZE - 1) : []
       let rest = fulfills ? waiting.slice(batch.length) : []
-      for (;;) {
+      for (let attempt = 1; ; attempt++) {
         const group = beacon.newGroup().submitProof(proofCall)
-        for (const pending of batch) group.fulfillRequest(fulfillCall(pending))
+        const calls = batch.map(fulfillCall)
+        for (const call of calls) group.fulfillRequest(call)
         try {
-          const { txIds, confirmations } = await group.send(SEND)
+          const { txIds, confirmedRound } = await send(
+            group,
+            [proofCall, ...calls].map(({ maxFee }) => maxFee),
+          )
           proven.add(round)
           failures.delete(key)
-          logger.info(
-            { ...context, txId: txIds[0], confirmedRound: confirmations[0].confirmedRound },
-            'Proof submitted',
-          )
-          batch.forEach((pending, i) =>
-            completed(pending, lastRound, txIds[i + 1], confirmations[i + 1].confirmedRound),
-          )
+          logger.info({ ...context, txId: txIds[0], confirmedRound }, 'Proof submitted')
+          batch.forEach((pending, i) => completed(pending, lastRound, txIds[i + 1], confirmedRound))
           break
         } catch (err) {
           if (!batch.length) throw err
-          const at = failedIndex(err)
+          const at = attempt < MAX_DELIVERING_PROOF_ATTEMPTS ? failedIndex(err) : undefined
           const app = at ? batch[at - 1]?.[1].requesterAppId : undefined
           const dropped = batch.filter(([, request]) => app === undefined || request.requesterAppId === app)
           batch = batch.filter((pending) => !dropped.includes(pending))
