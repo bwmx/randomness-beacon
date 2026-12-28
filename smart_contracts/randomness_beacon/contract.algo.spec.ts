@@ -188,7 +188,7 @@ describe('RandomnessBeacon contract', () => {
     ctx.defaultSender = requesterAccount
 
     // call test1 method, get a requestid and target round in return
-    const [requestId, targetRound] = exampleCallerContract.test1(costPayment)
+    const [requestId, targetRound] = exampleCallerContract.test1(costPayment, Global.round + 1)
 
     // should be a future round
     expect(BigInt(targetRound)).toBeGreaterThanOrEqual(BigInt(Global.round))
@@ -235,7 +235,7 @@ describe('RandomnessBeacon contract', () => {
     ctx.defaultSender = requesterAccount
 
     // call test1 method, returns requestId and targetRound Tuple
-    const [requestId, round] = exampleCallerContract.test1(feePayment)
+    const [requestId, round] = exampleCallerContract.test1(feePayment, Global.round + 1)
 
     // check request created correctly
     const createdRequest = beaconContract.requests(requestId).value
@@ -425,7 +425,7 @@ describe('RandomnessBeacon contract', () => {
       { rekeyTo: ctx.any.account() },
       { amount: 1 },
     ]) {
-      expect(() => example.test1(ctx.any.txn.payment({ ...costsPayment, ...bad }))).toThrow()
+      expect(() => example.test1(ctx.any.txn.payment({ ...costsPayment, ...bad }), Global.round + 1)).toThrow()
     }
     example.requestId.value = 7
     example.requester.value = new arc4.Address(requester)

@@ -1,4 +1,4 @@
-import { algos, microAlgos } from '@algorandfoundation/algokit-utils'
+import { algos, microAlgos, prepareGroupForSending } from '@algorandfoundation/algokit-utils'
 import { algorandFixture } from '@algorandfoundation/algokit-utils/testing'
 import { init as initVrf, keyPairFromSeed, prove } from '@bwmx/algorand-vrf-utils-ts'
 import { Address, encodeUint64, secretKeyToMnemonic } from 'algosdk'
@@ -41,6 +41,9 @@ describe('RandomnessBeacon on LocalNet', () => {
   }
   type Setup = Awaited<ReturnType<typeof deploy>>
 
+  /** The round after the block the next transaction or group lands in: the first it can request. */
+  const nextTarget = async () => (await localnet.context.algod.status().do()).lastRound + 2n
+
   async function request(setup: Setup, sender: Address, extra = 0n) {
     const payment = localnet.algorand.createTransaction.payment({
       sender,
@@ -49,7 +52,7 @@ describe('RandomnessBeacon on LocalNet', () => {
     })
     const result = await setup.caller.send.test1({
       sender,
-      args: { costsPayment: payment },
+      args: { costsPayment: payment, targetRound: await nextTarget() },
       populateAppCallResources: true,
       coverAppCallInnerTransactionFees: true,
       maxFee: algos(0.004),
@@ -70,6 +73,7 @@ describe('RandomnessBeacon on LocalNet', () => {
   async function requestTogether(setup: Setup, callers: Setup['caller'][]) {
     const { algorand, testAccount } = localnet.context
     const group = algorand.newGroup()
+    const targetRound = await nextTarget()
     for (const caller of callers) {
       group.addAppCallMethodCall(
         await caller.params.test1({
@@ -79,6 +83,7 @@ describe('RandomnessBeacon on LocalNet', () => {
               receiver: caller.appAddress,
               amount: microAlgos(setup.costs.fees + setup.costs.boxMbr),
             }),
+            targetRound,
           },
           maxFee: algos(0.004),
         }),
@@ -725,7 +730,7 @@ describe('RandomnessBeacon on LocalNet', () => {
     })
     await expect(
       setup.caller.send.test1({
-        args: { costsPayment: misdirected },
+        args: { costsPayment: misdirected, targetRound: await nextTarget() },
         populateAppCallResources: true,
         coverAppCallInnerTransactionFees: true,
         maxFee: algos(0.004),
@@ -733,6 +738,34 @@ describe('RandomnessBeacon on LocalNet', () => {
     ).rejects.toThrow()
     expect(await setup.beacon.state.global.totalPendingRequests()).toBe(0n)
     expect((await algorand.account.getInformation(setup.caller.appAddress)).balance.microAlgo).toBe(100_000n)
+  })
+
+  test('a request still works when it lands in a later block than it was built for', async () => {
+    const setup = await deploy()
+    const { algorand, testAccount, algod } = localnet.context
+    const targetRound = (await nextTarget()) + 3n
+    const params = await setup.caller.params.test1({
+      args: {
+        costsPayment: algorand.createTransaction.payment({
+          sender: testAccount.addr,
+          receiver: setup.caller.appAddress,
+          amount: microAlgos(setup.costs.fees + setup.costs.boxMbr),
+        }),
+        targetRound,
+      },
+      maxFee: algos(0.004),
+    })
+    const { atc } = await (await algorand.newGroup().addAppCallMethodCall(params)).build()
+    // Resolves the box references now, as a wallet would before the user signs.
+    const prepared = await prepareGroupForSending(
+      atc,
+      algod,
+      { populateAppCallResources: true, coverAppCallInnerTransactionFees: true },
+      { maxFees: new Map([[1, algos(0.004)]]), suggestedParams: await algorand.getSuggestedParams() },
+    )
+    await advancePast((await algod.status().do()).lastRound)
+    await prepared.execute(algod, 4)
+    expect(await setup.beacon.state.box.rounds.value(targetRound)).toMatchObject({ pending: 1n })
   })
 
   test('only requester-app expiry can cancel, even after the user closes their account', async () => {

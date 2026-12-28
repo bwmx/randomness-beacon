@@ -28,7 +28,12 @@ export class ExampleCaller extends Contract implements IRandomnessBeaconRequeste
     this.beaconApp.value = beaconApp
   }
 
-  public test1(costsPayment: gtxn.PaymentTxn): [uint64, uint64] {
+  /**
+   * Requests randomness for `targetRound`. The caller names the round because the beacon's box for it must be referenced
+   * by the transaction: a round relative to `Global.round` would depend on the block the transaction lands in. Pick one
+   * a few rounds after the last, as it must still be in the future then.
+   */
+  public test1(costsPayment: gtxn.PaymentTxn, targetRound: uint64): [uint64, uint64] {
     // ponytail: one request/claim at a time; use funded boxes for a concurrent requester app.
     loggedAssert(this.requestId.value === 0 && this.refund.value === 0, 'PreviousRequestUnclaimed')
     loggedAssert(
@@ -49,7 +54,6 @@ export class ExampleCaller extends Contract implements IRandomnessBeaconRequeste
       amount: costsPayment.amount,
       fee: 0,
     })
-    const targetRound: uint64 = Global.round + 1
     const request = arc4.abiCall<typeof RandomnessBeacon.prototype.createRequest>({
       appId: this.beaconApp.value,
       args: [new arc4.Address(Txn.sender), targetRound, feePayment],
