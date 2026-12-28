@@ -16,10 +16,17 @@ export type Log = {
   role: string
 }
 
-/** A proxy to LocalNet's algod that records request paths and can simulate an RPC outage or a remote node's latency. */
+export type Fault = 'slow' | 'busy' | 'silent' | 'dropped' | 'answer lost'
+
+/**
+ * A proxy to LocalNet's algod that records request paths and can simulate an RPC outage, a remote node's latency, or
+ * single requests going wrong: `faultAt` names the fault, if any, of the nth request.
+ */
 export async function algodProxy(latencyMs = 0) {
   const paths: string[] = []
   let outage = false
+  let faultAt: (n: number) => Fault | undefined = () => undefined
+  let faulty = 0
   const server = createServer((incoming, outgoing) => {
     paths.push(incoming.url!)
     if (outage) {
@@ -27,9 +34,24 @@ export async function algodProxy(latencyMs = 0) {
       outgoing.end('test RPC outage')
       return
     }
+    const fault = faultAt(faulty++)
+    if (fault === 'silent') return
+    if (fault === 'dropped') {
+      outgoing.destroy()
+      return
+    }
+    if (fault === 'busy') {
+      outgoing.writeHead(502)
+      outgoing.end('test bad gateway')
+      return
+    }
     const upstream = httpRequest(
       { hostname: '127.0.0.1', port: 4001, path: incoming.url, method: incoming.method, headers: incoming.headers },
       (response) => {
+        if (fault === 'answer lost') {
+          outgoing.destroy()
+          return
+        }
         outgoing.writeHead(response.statusCode!, response.headers)
         response.pipe(outgoing)
       },
@@ -38,7 +60,7 @@ export async function algodProxy(latencyMs = 0) {
       outgoing.writeHead(502)
       outgoing.end()
     })
-    setTimeout(() => incoming.pipe(upstream), latencyMs)
+    setTimeout(() => incoming.pipe(upstream), latencyMs + (fault === 'slow' ? 1_500 : 0))
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -49,6 +71,10 @@ export async function algodProxy(latencyMs = 0) {
     paths,
     setOutage: (value: boolean) => {
       outage = value
+    },
+    setFaults: (faults: typeof faultAt) => {
+      faultAt = faults
+      faulty = 0
     },
     close: async () => {
       outage = false

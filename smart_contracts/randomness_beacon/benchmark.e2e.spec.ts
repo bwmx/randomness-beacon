@@ -149,8 +149,8 @@ describe('RandomnessBeacon benchmark', () => {
     table(
       'Daemon delivery',
       `Time from the target round's commit, with ${RPC_LATENCY_MS} ms added to every algod call to imitate a remote ` +
-        'node. Dev-mode LocalNet confirms each group immediately, so add block time (about 2.8 s per block on ' +
-        'public networks).',
+        'node. Dev-mode LocalNet confirms each group at once, so use these to compare versions, not to predict delays. ' +
+        'On public networks a proof lands two blocks after the target round at the earliest (about 5 s).',
       rows,
     )
   }, 90_000)

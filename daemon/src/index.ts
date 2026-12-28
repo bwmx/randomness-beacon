@@ -1,11 +1,13 @@
 import { AlgorandClient, microAlgo, prepareGroupForSending } from '@algorandfoundation/algokit-utils'
 import { init as initVrf, prove } from '@bwmx/algorand-vrf-utils-ts'
-import { makeBasicAccountTransactionSigner, waitForConfirmation } from 'algosdk'
+import { assignGroupID, encodeUint64, makeBasicAccountTransactionSigner } from 'algosdk'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { connect, retrying, transient } from './algod'
 import { RandomnessBeaconClient, RandomnessRequest, RoundState } from './clients/RandomnessBeaconClient'
 import { loadConfig } from './config'
 import logger, { describe, errorCode, failedIndex } from './logger'
 import {
+  BEHIND_VALIDITY_WINDOW,
   canProve,
   chunk,
   MAX_DELIVERING_PROOF_ATTEMPTS,
@@ -19,6 +21,8 @@ import {
 const LOW_BALANCE = microAlgo(100_000)
 const SEND = { populateAppCallResources: true, coverAppCallInnerTransactionFees: true }
 const REQUESTS_PREFIX = Buffer.from('requests')
+const ROUNDS_PREFIX = Buffer.from('rounds')
+const boxName = (prefix: Buffer, id: bigint) => Buffer.concat([prefix, encodeUint64(id)])
 const isProven = (state?: RoundState) => !!state?.output.some((byte) => byte !== 0)
 /** A box deleted between listing and reading it (fulfilled or cancelled meanwhile) reads as absent. */
 const absent = (err: unknown) => {
@@ -27,12 +31,18 @@ const absent = (err: unknown) => {
 }
 
 type Pending = [requestId: bigint, request: RandomnessRequest]
+type ProofCall = {
+  args: { round: bigint; proof: Uint8Array }
+  maxFee: ReturnType<typeof microAlgo>
+  firstValidRound: bigint
+  validityWindow: bigint
+}
 
 async function main(signal: AbortSignal) {
-  const { algodConfig, beaconAppId, role, manager: relayer, vrfSecretKey, vrfPublicKey } = loadConfig()
+  const { algodConfig, algodFallbacks, beaconAppId, role, manager: relayer, vrfSecretKey, vrfPublicKey } = loadConfig()
   const proves = role !== 'keeper'
   const fulfills = role !== 'watcher'
-  const algorand = AlgorandClient.fromConfig({ algodConfig })
+  const algorand = AlgorandClient.fromClients({ algod: await connect([algodConfig, ...algodFallbacks]) })
   const { algod } = algorand.client
   const beacon = new RandomnessBeaconClient({
     algorand,
@@ -60,6 +70,17 @@ async function main(signal: AbortSignal) {
     'Randomness beacon daemon started',
   )
 
+  // The last committed round any node has shown us, and who is waiting for the next one.
+  let tip = 0n
+  let wake: (() => void)[] = []
+  const nextBlock = (seen: bigint) =>
+    tip > seen ? Promise.resolve() : new Promise<void>((resolve) => wake.push(resolve))
+  function advance(round: bigint) {
+    if (round <= tip) return
+    tip = round
+    for (const resolve of wake.splice(0)) resolve()
+  }
+
   // Per-round/request retry backoff, so something that keeps failing is not retried (and logged) every block.
   const failures = new Map<string, { count: number; retryAt: bigint }>()
   let health = new Map<string, string>()
@@ -75,7 +96,8 @@ async function main(signal: AbortSignal) {
   const backingOff = (key: string, lastRound: bigint) => lastRound < (failures.get(key)?.retryAt ?? 0n)
   function failed(key: string, lastRound: bigint, context: Record<string, unknown>, message: string, err: unknown) {
     const count = (failures.get(key)?.count ?? 0) + 1
-    const retryAt = lastRound + retryDelay(count)
+    // The node, not the transaction, was at fault: try again at the next block.
+    const retryAt = transient(err) ? tip + 1n : lastRound + retryDelay(count)
     failures.set(key, { count, retryAt })
     logger.error({ ...context, attempt: count, retryAt, code: errorCode(err), error: describe(err) }, message)
     logger.debug({ err }, `${message}: details`)
@@ -120,22 +142,53 @@ async function main(signal: AbortSignal) {
   async function send(
     group: Pick<ReturnType<typeof beacon.newGroup>, 'composer'>,
     maxFees: ReturnType<typeof microAlgo>[],
+    posted?: () => void,
   ) {
     const { atc, transactions } = await (await group.composer()).build()
     const suggestedParams = await algorand.getSuggestedParams()
     const context = { maxFees: new Map(maxFees.entries()), suggestedParams }
-    const prepared = await prepareGroupForSending(atc, algod, SEND, context)
-    const txIds = await prepared.submit(algod)
-    const rounds = Number(transactions[0].txn.lastValid - BigInt(suggestedParams.firstValid)) + 1
-    const { confirmedRound } = await waitForConfirmation(algod, txIds[0], rounds)
-    return { txIds, confirmedRound }
+    const prepared = await retrying(() => prepareGroupForSending(atc, algod, SEND, context))
+    const signed = await prepared.gatherSignatures()
+    await retrying(() => algod.sendRawTransaction(signed).do())
+    posted?.()
+    const txIds = prepared.buildGroup().map(({ txn }) => txn.txID())
+    return { txIds, confirmedRound: await confirm(signed, txIds[0], transactions[0].txn.lastValid) }
+  }
+
+  /**
+   * The round `txId` confirmed in. A failed lookup says nothing about the transaction, so only its rejection or expiry
+   * ends this. The same signed bytes are sent again at each block, in case the node that accepted them has lost them.
+   */
+  async function confirm(signed: Uint8Array[], txId: string, lastValid: bigint): Promise<bigint> {
+    for (;;) {
+      const seen = tip
+      const info = await algod
+        .pendingTransactionInformation(txId)
+        .do()
+        .catch(() => undefined)
+      if (info?.confirmedRound) {
+        advance(info.confirmedRound)
+        return info.confirmedRound
+      }
+      if (info?.poolError) throw new Error(`Transaction rejected: ${info.poolError}`)
+      if (seen > lastValid + 1n) throw new Error(`Transaction ${txId} not confirmed by round ${lastValid}`)
+      // The main loop follows the chain; look again at each block, and after a while in case it is stuck.
+      await Promise.race([nextBlock(seen), sleep(3_000)])
+      if (tip > seen) {
+        algod
+          .sendRawTransaction(signed)
+          .do()
+          .catch((err) => logger.debug({ txId, error: describe(err) }, 'Not sent again'))
+      }
+    }
   }
 
   /** Fulfills up to 16 requests in one group; one failing callback fails the group, so then each is sent alone. */
   async function fulfillBatch(batch: Pending[], lastRound: bigint): Promise<void> {
     const calls = batch.map(fulfillCall)
     const group = beacon.newGroup()
-    for (const call of calls) group.fulfillRequest(call)
+    // A node that has not seen the proof yet must refuse this as too early rather than run it and fail.
+    for (const call of calls) group.fulfillRequest({ ...call, firstValidRound: tip + 1n })
     try {
       const sent = await send(
         group,
@@ -145,7 +198,10 @@ async function main(signal: AbortSignal) {
     } catch (err) {
       if (batch.length === 1) {
         const [pending] = batch
-        failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
+        if (errorCode(err) === 'ERR:UnknownRequest') {
+          listed = '' // delivered, or about to be: only a new listing can tell
+          logger.debug(requestContext(pending, lastRound), 'Request is gone or being fulfilled')
+        } else failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
         return
       }
       const requestIds = batch.map(([id]) => id)
@@ -154,13 +210,84 @@ async function main(signal: AbortSignal) {
     }
   }
 
+  /**
+   * Fulfills requests of a round whose proof is only pending: simulates them behind that proof, then sends them without
+   * it once it is `posted`, so they can land in its block. Falls back to the usual path after the proof confirms.
+   */
+  async function fulfillBehind(
+    proofCall: ProofCall,
+    batch: Pending[],
+    lastRound: bigint,
+    posted: Promise<boolean>,
+    confirmed: Promise<bigint | undefined>,
+  ): Promise<void> {
+    const roundBox = boxName(ROUNDS_PREFIX, proofCall.args.round)
+    const calls = batch.map(fulfillCall)
+    // Fill the proof's references, so that everything the fulfillments touch is referenced by their own transactions.
+    const group = beacon.newGroup().submitProof({ ...proofCall, boxReferences: Array(8).fill(roundBox) })
+    calls.forEach((call, i) => {
+      const own = boxName(REQUESTS_PREFIX, call.args.requestId)
+      group.fulfillRequest({
+        ...call,
+        boxReferences: i ? [own] : [own, roundBox],
+        firstValidRound: lastRound + 1n,
+        validityWindow: BEHIND_VALIDITY_WINDOW,
+      })
+    })
+    let txns
+    try {
+      const { atc } = await (await group.composer()).build()
+      const suggestedParams = await algorand.getSuggestedParams()
+      const maxFees = new Map([proofCall.maxFee, ...calls.map(({ maxFee }) => maxFee)].entries())
+      const prepared = await retrying(() => prepareGroupForSending(atc, algod, SEND, { maxFees, suggestedParams }))
+      txns = prepared
+        .buildGroup()
+        .slice(1)
+        .map(({ txn }) => txn)
+    } catch (err) {
+      // Not the requests' fault: the node had a bad moment, or the proof (transaction 0) has landed already.
+      if (transient(err) || failedIndex(err) === 0)
+        return (await confirmed) ? fulfillBatch(batch, lastRound) : undefined
+      if (batch.length === 1) {
+        const [pending] = batch
+        failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
+        return
+      }
+      await Promise.all(batch.map((pending) => fulfillBehind(proofCall, [pending], lastRound, posted, confirmed)))
+      return
+    }
+    for (const txn of txns) txn.group = undefined
+    assignGroupID(txns)
+    const signed = txns.map((txn) => txn.signTxn(relayer.sk))
+    if (!(await posted)) return
+    try {
+      // A node the proof has not reached yet refuses these; it has them both within moments.
+      const early = (err: unknown) => transient(err) || errorCode(err) === 'ERR:RoundNotProven'
+      await retrying(() => algod.sendRawTransaction(signed).do(), early)
+      const confirmedRound = await confirm(signed, txns[0].txID(), lastRound + BEHIND_VALIDITY_WINDOW)
+      batch.forEach((pending, i) => completed(pending, lastRound, txns[i].txID(), confirmedRound))
+    } catch (err) {
+      const requestIds = batch.map(([id]) => id)
+      logger.debug(
+        { requestIds, lastRound, error: describe(err) },
+        'Fulfilling behind the proof failed; retrying after it',
+      )
+      if (await confirmed) await fulfillBatch(batch, lastRound)
+    }
+  }
+
   async function submitProof(round: bigint, waiting: Pending[], lastRound: bigint) {
     const key = `round:${round}`
     const context = { round, pending: waiting.length, lastRound }
+    let onPosted: (sent: boolean) => void = () => {}
+    let onConfirmed: (round?: bigint) => void = () => {}
     try {
       // Only the seed is needed; warm the suggested-params cache the send reads meanwhile.
-      const [{ block }] = await Promise.all([algod.block(round).headerOnly(true).do(), algorand.getSuggestedParams()])
-      const proofCall = {
+      const [{ block }] = await Promise.all([
+        retrying(() => algod.block(round).headerOnly(true).do()),
+        algorand.getSuggestedParams(),
+      ])
+      const proofCall: ProofCall = {
         args: { round, proof: prove(vrfSecretKey!, block.header.seed).proof },
         // Never pay more than the round's prepaid proof fees (the sum of its requests' shares), paid back to us.
         maxFee: microAlgo(waiting.reduce((sum, [, request]) => sum + request.proofFee, 0n)),
@@ -170,9 +297,15 @@ async function main(signal: AbortSignal) {
       }
       // Deliver in the proof's own block. One failing callback fails the whole group: simulation names it, so retry
       // without its app's requests (they likely fail alike), then send the proof alone, so that failing apps cannot
-      // hold it back one by one. Whatever is not delivered with the proof is sent as soon as it confirms.
+      // hold it back one by one. Whatever does not fit or is dropped follows right behind it, in groups of its own.
       let batch = fulfills ? waiting.slice(0, MAX_GROUP_SIZE - 1) : []
-      let rest = fulfills ? waiting.slice(batch.length) : []
+      const posted = new Promise<boolean>((resolve) => (onPosted = resolve))
+      const confirmed = new Promise<bigint | undefined>((resolve) => (onConfirmed = resolve))
+      const behind = (requests: Pending[]) =>
+        chunk(requests, MAX_GROUP_SIZE - 1).map((later) =>
+          fulfillBehind(proofCall, later, lastRound, posted, confirmed),
+        )
+      const following = behind(fulfills ? waiting.slice(batch.length) : [])
       for (let attempt = 1; ; attempt++) {
         const group = beacon.newGroup().submitProof(proofCall)
         const calls = batch.map(fulfillCall)
@@ -181,31 +314,38 @@ async function main(signal: AbortSignal) {
           const { txIds, confirmedRound } = await send(
             group,
             [proofCall, ...calls].map(({ maxFee }) => maxFee),
+            () => onPosted(true),
           )
+          onConfirmed(confirmedRound)
           proven.add(round)
           failures.delete(key)
           logger.info({ ...context, txId: txIds[0], confirmedRound }, 'Proof submitted')
           batch.forEach((pending, i) => completed(pending, lastRound, txIds[i + 1], confirmedRound))
           break
         } catch (err) {
-          if (!batch.length) throw err
+          if (!batch.length || transient(err)) throw err
           const at = attempt < MAX_DELIVERING_PROOF_ATTEMPTS ? failedIndex(err) : undefined
           const app = at ? batch[at - 1]?.[1].requesterAppId : undefined
           const dropped = batch.filter(([, request]) => app === undefined || request.requesterAppId === app)
           batch = batch.filter((pending) => !dropped.includes(pending))
-          rest = [...dropped, ...rest]
+          following.push(...behind(dropped))
           const requestIds = dropped.map(([id]) => id)
           logger.debug({ ...context, requestIds, error: describe(err) }, 'Grouped fulfillment failed; retrying without')
         }
       }
-      await Promise.all(chunk(rest, MAX_GROUP_SIZE).map((later) => fulfillBatch(later, lastRound)))
+      await Promise.all(following)
     } catch (err) {
-      failed(key, lastRound, context, 'Proof failed', err)
+      onPosted(false)
+      onConfirmed()
+      // A node that was behind can hide a proof that did land; then the round only needs its fulfillments.
+      if (errorCode(err) === 'ERR:RoundProven') proven.add(round)
+      else failed(key, lastRound, context, 'Proof failed', err)
     }
   }
 
   /** Starts the proofs and fulfillments `waiting` needs that are neither in flight nor backing off. */
   function dispatch(waiting: Map<bigint, Pending[]>, lastRound: bigint) {
+    if (signal.aborted) return
     const idle = (key: string) => !busy.has(key) && !backingOff(key, lastRound)
     const ready: Pending[] = []
     for (const [round, pending] of waiting) {
@@ -226,16 +366,27 @@ async function main(signal: AbortSignal) {
     }
   }
 
-  async function poll(lastRound: bigint) {
-    // Requests on the round that just committed were created in earlier blocks, so the last poll cached them:
-    // prove it before refreshing anything.
-    const fresh = [...requests].filter(([, request]) => request.round === lastRound)
-    if (fresh.length) dispatch(new Map([[lastRound, fresh]]), lastRound)
+  /** Requests by target round. */
+  function byRound(select: (round: bigint) => boolean = () => true) {
+    const rounds = new Map<bigint, Pending[]>()
+    for (const [id, request] of requests)
+      if (select(request.round)) rounds.set(request.round, [...(rounds.get(request.round) ?? []), [id, request]])
+    return rounds
+  }
 
+  let seen = { requests: 0n, proofs: 0n }
+  let refreshed = 0n
+  async function refresh() {
+    const lastRound = tip
     const [current, account] = await Promise.all([
       beacon.state.global.getAll(),
-      algorand.account.getInformation(relayer.addr),
+      algorand.account.getInformation(relayer.addr).catch(() => undefined), // only a warning needs it
     ])
+    if (current.nextRequestId! < seen.requests || current.totalProofs! < seen.proofs) {
+      logger.debug({ lastRound }, 'Node is behind; keeping the state already read')
+      return
+    }
+    seen = { requests: current.nextRequestId!, proofs: current.totalProofs! }
 
     const listing = `${current.nextRequestId}:${current.totalPendingRequests}`
     if (listing !== listed) {
@@ -246,7 +397,9 @@ async function main(signal: AbortSignal) {
           .filter((name) => name.length === 16 && name.subarray(0, 8).equals(REQUESTS_PREFIX))
           .map((name) => name.readBigUInt64BE(8)),
       )
-      for (const id of requests.keys()) if (!ids.has(id)) requests.delete(id)
+      // Only a complete listing can tell that a request is gone; a node that is behind may not list a new one yet.
+      const complete = BigInt(ids.size) === current.totalPendingRequests
+      if (complete) for (const id of requests.keys()) if (!ids.has(id)) requests.delete(id)
       await Promise.all(
         [...ids]
           .filter((id) => !requests.has(id))
@@ -255,11 +408,9 @@ async function main(signal: AbortSignal) {
             if (request) requests.set(id, request)
           }),
       )
-      listed = listing
+      listed = complete ? listing : ''
     }
-    const waiting = new Map<bigint, Pending[]>()
-    for (const [id, request] of requests)
-      waiting.set(request.round, [...(waiting.get(request.round) ?? []), [id, request]])
+    const waiting = byRound()
     for (const round of proven) if (!waiting.has(round)) proven.delete(round)
     for (const round of checkedAt.keys()) if (!waiting.has(round)) checkedAt.delete(round)
     const totalProofs = current.totalProofs!
@@ -277,10 +428,9 @@ async function main(signal: AbortSignal) {
       nextHealth.set(issue, message)
       if (health.get(issue) !== message) logger.warn({ issue, beaconAppId, ...context }, message)
     }
-    const available = account.balance.microAlgo - account.minBalance.microAlgo
-    warn('balance', available < LOW_BALANCE.microAlgo, 'Relayer balance is low; fund it to pay fees up front', {
-      spendable: available,
-    })
+    const available = account && account.balance.microAlgo - account.minBalance.microAlgo
+    const low = available === undefined ? health.has('balance') : available < LOW_BALANCE.microAlgo
+    warn('balance', low, 'Relayer balance is low; fund it to pay fees up front', { spendable: available })
     warn(
       'capacity',
       BigInt(requests.size) >= current.maxPendingRequests!,
@@ -313,36 +463,63 @@ async function main(signal: AbortSignal) {
       if (!(kind === 'round' ? waiting : requests).has(BigInt(id))) failures.delete(key)
     }
     logger.debug({ pending: requests.size, lastRound }, 'Polled')
-    dispatch(waiting, lastRound)
+    refreshed = lastRound
+    dispatch(waiting, tip)
   }
 
-  // algokit's HTTP client takes no abort signal, so stop waiting for a block on shutdown instead.
+  let pollFailures = 0
+  function pollFailed(err: unknown) {
+    pollFailures++
+    logger.error({ error: describe(err), attempt: pollFailures }, 'Poll failed')
+    logger.debug({ err }, 'Poll failure details')
+  }
+
+  // Refreshing runs beside the main loop, one at a time, so a slow read never delays the next block's proof.
+  let refreshing = false
+  async function poll() {
+    if (refreshing) return // it goes on until it has caught up with `tip`
+    refreshing = true
+    for (let at = -1n; at < tip && !signal.aborted;) {
+      at = tip
+      try {
+        await refresh()
+        if (pollFailures) logger.info({ after: pollFailures }, 'Polling recovered')
+        pollFailures = 0
+      } catch (err) {
+        pollFailed(err)
+      }
+    }
+    refreshing = false
+  }
+
+  // Stop waiting for a block on shutdown.
   const stopped = new Promise<never>((_, reject) => signal.addEventListener('abort', reject, { once: true }))
   stopped.catch(() => {})
-  // Back off while algod is unreachable (2, 4 … 60 s) instead of logging every attempt.
-  let lastRound = 0n
-  let pollFailures = 0
+  let unreachable = 0
   while (!signal.aborted) {
     try {
-      // Wake as soon as the next block commits (algod answers after about a minute if none does); retry a
-      // failed poll without waiting for another block.
-      const status =
-        lastRound && !pollFailures
-          ? await Promise.race([algod.statusAfterBlock(lastRound).do(), stopped])
-          : await algod.status().do()
-      lastRound = status.lastRound
-      await poll(lastRound)
-      if (pollFailures) logger.info({ after: pollFailures }, 'Polling recovered')
-      pollFailures = 0
+      // Wakes as soon as the next block commits, or after a while if none does.
+      const wait = tip && !unreachable ? algod.statusAfterBlock(tip).do() : algod.status().do()
+      wait.catch(() => {})
+      advance((await Promise.race([wait, stopped])).lastRound)
+      unreachable = 0
+      // Requests on rounds that committed since the last refresh are cached already: prove those first.
+      const fresh = byRound((round) => round > refreshed && round <= tip)
+      dispatch(fresh, tip)
+      void poll()
     } catch (err) {
       if (signal.aborted) break
-      pollFailures++
-      logger.error({ error: describe(err), attempt: pollFailures }, 'Poll failed')
-      logger.debug({ err }, 'Poll failure details')
-      await sleep(Math.min(1000 * 2 ** pollFailures, 60_000), undefined, { signal }).catch(() => {})
+      pollFailed(err)
+      // Each failure already took several attempts; add 0.5, 1, 2, 4 and then 5 s.
+      await sleep(Math.min(250 * 2 ** ++unreachable, 5_000), undefined, { signal }).catch(() => {})
     }
   }
-  await Promise.all(inFlight)
+  // Transactions in flight still need the chain followed, to see them confirm or expire.
+  const settled = Promise.all(inFlight)
+  while (inFlight.size) {
+    const next = algod.statusAfterBlock(tip).do()
+    await Promise.race([settled, next.then(({ lastRound }) => advance(lastRound)).catch(() => sleep(500))])
+  }
 }
 
 const controller = new AbortController()

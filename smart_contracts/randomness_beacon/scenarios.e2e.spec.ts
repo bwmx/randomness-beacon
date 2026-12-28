@@ -319,4 +319,61 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     expect(logs.filter((log) => log.level >= 50)).toEqual([])
     expect(await setup.beacon.state.global.totalProofs()).toBe(3n)
   }, 60_000)
+
+  /** Serves four rounds of 20 requests each while algod misbehaves; one failing round must not stop the rest. */
+  async function serveThrough(env: Record<string, string>, misbehave: () => void) {
+    const setup = await setupWith({ capacity: 200n })
+    const caller = await setup.newCaller(80)
+    const { logs, start, waitFor, stop } = daemons()
+    try {
+      start({ ...(await daemonEnv(setup)), ...env })
+      await waitFor('daemon started')
+      misbehave()
+      for (let served = 20n; served <= 80n; served += 20n) {
+        const round = (await setup.lastRound()) + 4n
+        await setup.requestOn(round, [caller], 20)
+        await setup.advanceTo(round)
+        // LocalNet only makes blocks for transactions: keep them coming, as retries wait for the next one.
+        await expect
+          .poll(
+            async () => {
+              const fulfilled = await caller.state.global.totalFulfilled()
+              if (fulfilled !== served) await setup.advanceTo((await setup.lastRound()) + 1n)
+              return fulfilled
+            },
+            { timeout: 15_000, interval: 1_000, message: JSON.stringify(logs.filter((log) => log.level >= 40)) },
+          )
+          .toBe(served)
+      }
+    } finally {
+      await stop()
+    }
+    expect(await setup.beacon.state.global.totalPendingRequests()).toBe(0n)
+    expect(await setup.beacon.state.global.totalProofs()).toBe(4n)
+    // Nothing was paid for twice: the beacon keeps only its own minimum balance and rounding dust.
+    expect(await balance(setup.beacon.appAddress)).toBeLessThan(100_100n)
+  }
+
+  test.each(['slow', 'busy', 'silent', 'dropped', 'answer lost'] as const)(
+    'a daemon keeps delivering while every fifth algod request is %s',
+    async (fault) => {
+      const proxy = await algodProxy()
+      await serveThrough({ ALGOD_PORT: proxy.port }, () =>
+        proxy.setFaults((n) => (n % 5 === 4 ? fault : undefined)),
+      ).finally(proxy.close)
+    },
+    90_000,
+  )
+
+  test('a daemon carries on with its fallback node when the main one goes silent', async () => {
+    const proxy = await algodProxy()
+    await serveThrough(
+      {
+        ALGOD_PORT: proxy.port,
+        ALGOD_FALLBACK_SERVERS: 'http://127.0.0.1:4001',
+        ALGOD_FALLBACK_TOKENS: 'a'.repeat(64),
+      },
+      () => proxy.setFaults(() => 'silent'),
+    ).finally(proxy.close)
+  }, 90_000)
 })

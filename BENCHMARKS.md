@@ -18,13 +18,13 @@ One `submitProof` followed by fulfillments of its round, with a trivial callback
 
 ## Daemon delivery
 
-Time from the target round's commit, with 50 ms added to every algod call to imitate a remote node. Dev-mode LocalNet confirms each group immediately, so add block time (about 2.8 s per block on public networks).
+Time from the target round's commit, with 50 ms added to every algod call to imitate a remote node. Dev-mode LocalNet confirms each group at once, so use these to compare versions, not to predict delays. On public networks a proof lands two blocks after the target round at the earliest (about 5 s).
 
 | Requests on the round | Plus failing requester apps | Proof confirmed (ms) | All delivered (ms) | algod calls |
 | --------------------- | --------------------------- | -------------------- | ------------------ | ----------- |
-| 1                     | 0                           | 340                  | 340                | 12          |
-| 15                    | 0                           | 376                  | 377                | 12          |
-| 64                    | 0                           | 380                  | 717                | 36          |
-| 128                   | 0                           | 426                  | 899                | 52          |
-| 1                     | 5                           | 419                  | 717                | 28          |
-| 1                     | 14                          | 456                  | 762                | 38          |
+| 1                     | 0                           | 268                  | 268                | 11          |
+| 15                    | 0                           | 314                  | 315                | 11          |
+| 64                    | 0                           | 385                  | 585                | 33          |
+| 128                   | 0                           | 522                  | 864                | 56          |
+| 1                     | 5                           | 394                  | 563                | 31          |
+| 1                     | 14                          | 439                  | 611                | 49          |
