@@ -30,6 +30,7 @@ jobs:
       app_id: ${{ steps.deploy.outputs.app_id }}
       operation: ${{ steps.deploy.outputs.operation }}
       tx_id: ${{ steps.deploy.outputs.tx_id }}
+      vrf_public_key: ${{ steps.verify.outputs.vrf_public_key }}
     steps:
       # Re-running an old workflow would otherwise publish old code as the newest app.
       - name: Refuse a superseded commit
@@ -63,11 +64,14 @@ jobs:
           node --env-file=deployments/testnet.env -r ts-node/register/transpile-only
           smart_contracts/index.ts randomness_beacon
       - name: Verify
+        id: verify
         env:
           APP_ID: ${{ steps.deploy.outputs.app_id }}
-        run: >-
-          node --env-file=deployments/testnet.env -r ts-node/register/transpile-only
-          smart_contracts/randomness_beacon/check-deployment.ts verify "$APP_ID"
+        run: |
+          node --env-file=deployments/testnet.env -r ts-node/register/transpile-only \
+            smart_contracts/randomness_beacon/check-deployment.ts verify "$APP_ID"
+          node --env-file=deployments/testnet.env \
+            -p '`vrf_public_key=${process.env.VRF_KEYPAIR_PUBLIC_KEY.trim()}`' >> "$GITHUB_OUTPUT"
       - name: Summary
         if: always() && steps.deploy.outputs.app_id != ''
         env:
@@ -85,18 +89,23 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Permanent app ID -> commit, ABI and client record. Separate, so the job with the key cannot write to the repo.
+  # Permanent app ID -> commit, ABI and client record, then the app's public details in main's README.
+  # Separate, so the job with the key cannot write to the repo.
   record:
     needs: deploy
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: contract-artifacts
           path: artifacts
-      - env:
+      - name: Create the release
+        env:
           GH_TOKEN: ${{ github.token }}
           APP_ID: ${{ needs.deploy.outputs.app_id }}
           TX_ID: ${{ needs.deploy.outputs.tx_id }}
@@ -108,3 +117,21 @@ jobs:
             --notes "Commit $GITHUB_SHA. Creation transaction: ${TX_ID:-see an earlier run}." \
             artifacts/randomness_beacon/RandomnessBeacon.arc56.json \
             artifacts/randomness_beacon/RandomnessBeaconClient.ts
+      - name: Update the README
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ needs.deploy.outputs.app_id }}
+          VRF_PUBLIC_KEY: ${{ needs.deploy.outputs.vrf_public_key }}
+        run: |
+          # Re-running an old workflow must not put an old app back.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/release" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::notice::release is now at $head; its own run updates the README"
+            exit 0
+          fi
+          node .github/scripts/update-testnet-readme.mjs
+          if git diff --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "docs: TestNet beacon is now app $APP_ID"
+          git push origin HEAD:main
