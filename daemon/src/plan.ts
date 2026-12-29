@@ -6,8 +6,18 @@
 export const PROOF_VALIDITY_WINDOW = 10n
 export const MAX_SEED_AGE = 1001n - PROOF_VALIDITY_WINDOW
 
+/**
+ * Validity window (rounds) for fulfillments sent right behind their pending proof. Relays drop those that overtake it,
+ * and until they expire a node that still holds them refuses new ones for the same requests, so this is only a little
+ * longer than they normally need.
+ */
+export const BEHIND_VALIDITY_WINDOW = 3n
+
 /** Transactions per group (protocol limit); a proof's group carries up to 15 of its round's fulfillments. */
 export const MAX_GROUP_SIZE = 16
+
+/** Attempts to deliver requests in the proof's own group before sending the proof alone. */
+export const MAX_DELIVERING_PROOF_ATTEMPTS = 2
 
 /**
  * Whether the seed of `round` can be proven now, given the last committed round: from the moment the round is

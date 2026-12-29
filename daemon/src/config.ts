@@ -1,11 +1,14 @@
 import { Account, mnemonicToSecretKey } from 'algosdk'
 import { keyPairFromSeed } from '@bwmx/algorand-vrf-utils-ts'
+import type { Node } from './algod'
 
 export const ROLES = ['watcher', 'keeper', 'both'] as const
 export type Role = (typeof ROLES)[number]
 
 export type Config = {
-  algodConfig: { server: string; port?: number; token: string }
+  algodConfig: Node
+  /** Further nodes on the same network, used alongside the first. */
+  algodFallbacks: Node[]
   beaconAppId: bigint
   /** watcher submits round proofs, keeper fulfills requests of proven rounds, both does both. */
   role: Role
@@ -13,6 +16,16 @@ export type Config = {
   /** 64-byte VRF secret key: seed || public key. Absent for a keeper, which never proves. */
   vrfSecretKey?: Uint8Array
   vrfPublicKey?: Uint8Array
+}
+
+function isServerUrl(server: string): boolean {
+  if (!/^https?:\/\//i.test(server)) return false
+  try {
+    const url = new URL(server)
+    return !(!url.hostname || url.username || url.password || url.search || url.hash || url.port === '0')
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -29,29 +42,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   const server = required('ALGOD_SERVER')
-  if (server) {
-    try {
-      const url = new URL(server)
-      if (
-        !/^https?:\/\//i.test(server) ||
-        !url.hostname ||
-        url.username ||
-        url.password ||
-        url.search ||
-        url.hash ||
-        url.port === '0'
-      ) {
-        throw new Error('Invalid algod URL')
-      }
-    } catch {
-      errors.push(
-        'ALGOD_SERVER must be an absolute HTTP(S) URL with a valid port and no credentials, query, or fragment',
-      )
-    }
+  if (server && !isServerUrl(server)) {
+    errors.push('ALGOD_SERVER must be an absolute HTTP(S) URL with a valid port and no credentials, query, or fragment')
   }
   const port = read('ALGOD_PORT')
   if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
     errors.push('ALGOD_PORT must be an integer between 1 and 65535')
+  }
+
+  // Each fallback has its own token: the main node's must not reach another provider.
+  const list = (name: string) =>
+    read(name)
+      ? read(name)
+          .split(',')
+          .map((item) => item.trim())
+      : []
+  const fallbackServers = list('ALGOD_FALLBACK_SERVERS')
+  const fallbackTokens = list('ALGOD_FALLBACK_TOKENS')
+  if (!fallbackServers.every(isServerUrl)) {
+    errors.push('ALGOD_FALLBACK_SERVERS must be a comma-separated list of URLs like ALGOD_SERVER, including any port')
+  }
+  if (fallbackTokens.length && fallbackTokens.length !== fallbackServers.length) {
+    errors.push('ALGOD_FALLBACK_TOKENS must have one entry per fallback server (empty for a tokenless one)')
   }
 
   const appId = required('BEACON_APP_ID')
@@ -79,7 +91,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       vrfSecretKey.length !== 64 ||
       ![vrfSecretKey.toString('base64'), vrfSecretKey.toString('base64').replace(/=+$/, '')].includes(encodedKey)
     ) {
-      errors.push('VRF_PRIVATE_KEY must be a base64 64-byte VRF secret key (npm run generate-keypair)')
+      errors.push('VRF_PRIVATE_KEY must be a base64 64-byte VRF secret key (pnpm run generate-keypair)')
     } else if (!vrfSecretKey.subarray(32).equals(keyPairFromSeed(vrfSecretKey.subarray(0, 32)).publicKey)) {
       errors.push('VRF_PRIVATE_KEY public key does not match its secret seed; restore the original keypair')
     }
@@ -88,6 +100,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (errors.length) throw new Error(`Invalid configuration:\n  - ${errors.join('\n  - ')}`)
   return {
     algodConfig: { server, port: port ? Number(port) : undefined, token: read('ALGOD_TOKEN') },
+    algodFallbacks: fallbackServers.map((fallback, i) => ({ server: fallback, token: fallbackTokens[i] ?? '' })),
     beaconAppId: BigInt(appId),
     role,
     manager: manager!,
