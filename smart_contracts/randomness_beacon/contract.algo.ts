@@ -26,6 +26,7 @@ import {
   BOX_CREATE_COST,
   ERR_CALLER_NOT_APP,
   ERR_CAPACITY_EXHAUSTED,
+  ERR_DUPLICATE_REQUEST,
   ERR_INVALID_PAYMENT,
   ERR_INVALID_PROOF,
   ERR_NO_REQUESTS_FOR_ROUND,
@@ -72,8 +73,8 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   /* the public key used to verify VRF proofs */
   publicKey = GlobalState<VrfPublicKey>({ key: 'publicKey' })
 
-  /* the next requestId index, useful for tracking. set to 1 initially */
-  nextRequestId = GlobalState<uint64>({ key: 'nextRequestId', initialValue: 1 })
+  /* number of requests ever created: lets relayers notice a new one without listing boxes */
+  totalRequests = GlobalState<uint64>({ key: 'totalRequests', initialValue: 0 })
 
   /* box map of randomness requests */
   requests = BoxMap<uint64, RandomnessRequest>({ keyPrefix: 'requests' })
@@ -153,17 +154,14 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   }
 
   /**
-   * Gets and increments the next request ID
-   * @returns the next available request ID
-   * @description increments the nextRequestId global state + 1
+   * Derives a request's ID from what its sender knows before signing. The ID names the request's box, which the
+   * transaction must reference in advance: an ID from a counter would make concurrent requests invalidate each other.
    */
-  private _getNextRequestId(): uint64 {
-    // get the current value
-    const requestId = this.nextRequestId.value
-    // increment on global state
-    this.nextRequestId.value += 1
-
-    return requestId
+  private _requestId(requesterAppId: uint64, requesterAddress: arc4.Address, round: uint64, nonce: uint64): uint64 {
+    const digest = op.sha256(
+      op.itob(requesterAppId).concat(requesterAddress.bytes).concat(op.itob(round)).concat(op.itob(nonce)),
+    )
+    return op.extractUint64(digest, 0)
   }
 
   /**
@@ -217,25 +215,28 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   /*
    * Internal function to create a request box and store the request
    */
-  private _createRequest(request: RandomnessRequest): uint64 {
-    // get next available requestId
-    const requestId = this._getNextRequestId()
+  private _createRequest(requestId: uint64, request: RandomnessRequest): void {
     // store request in box
     this.requests(requestId).value = clone(request)
     // increment the total pending requests
     this.totalPendingRequests.value += 1
-    // return requestId
-    return requestId
+    this.totalRequests.value += 1
   }
 
   /**
    *
    * @param requesterAddress who the request is on behalf of?
    * @param round the round to request the randomness for
+   * @param nonce any number not already used for the same app, requesterAddress and round
    * @param costsPayment payment covering txnFees + boxCost
    * @returns a unique request ID to be used to identify the request
    */
-  public createRequest(requesterAddress: arc4.Address, round: uint64, costsPayment: gtxn.PaymentTxn): uint64 {
+  public createRequest(
+    requesterAddress: arc4.Address,
+    round: uint64,
+    nonce: uint64,
+    costsPayment: gtxn.PaymentTxn,
+  ): uint64 {
     // when not paused, users can create new requests
     this.whenNotPaused()
     // ensure there is capacity for more pending requests
@@ -248,6 +249,9 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
     const callerAppId = Global.callerApplicationId
     // this method should only be callable by app inner txns
     loggedAssert(callerAppId !== 0, ERR_CALLER_NOT_APP)
+    // a finished request's round has passed, so only a pending one can have the same ID
+    const requestId = this._requestId(callerAppId, requesterAddress, round, nonce)
+    loggedAssert(!this.requests(requestId).exists, ERR_DUPLICATE_REQUEST)
     // get minimimum expected fees and costs
     const { fees, boxMbr } = this.getCosts()
     // ensure costsPayment covers fees and boxcost (box storage cost will be refunded)
@@ -288,7 +292,7 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
     }
 
     // create new request, store box, update state etc
-    const requestId = this._createRequest(r)
+    this._createRequest(requestId, r)
 
     // emit created event
     emit<RequestCreated>({

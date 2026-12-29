@@ -34,7 +34,7 @@
     "@bwmx/algorand-vrf-utils-ts": "git+https://github.com/bwmx/algorand-vrf-utils-ts.git#92c8b60617feb17f5327f17d47020595eb025818",
     "algosdk": "^3.5.2",
     "pino": "^10.1.0",
-    "pino-pretty": "^13.1.2",
+    "pino-pretty": "^13.2.0",
     "polytype": "^0.17.0"
   },
   "devDependencies": {
