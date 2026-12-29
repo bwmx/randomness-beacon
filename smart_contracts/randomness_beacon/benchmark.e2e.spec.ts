@@ -33,7 +33,7 @@ const countInner = (result: modelsv2.PendingTransactionResponse): number =>
   (result.innerTxns ?? []).reduce((sum, inner) => sum + 1 + countInner(inner), 0)
 
 describe('RandomnessBeacon benchmark', () => {
-  const localnet = algorandFixture({ testAccountFunding: algos(50) })
+  const localnet = algorandFixture({ testAccountFunding: algos(200) })
   beforeAll(initVrf)
   beforeEach(localnet.newScope)
   afterAll(() => {
@@ -134,6 +134,7 @@ describe('RandomnessBeacon benchmark', () => {
       [15, 0],
       [64, 0],
       [128, 0],
+      [512, 0],
       [1, 5],
       [1, 14],
     ]) {

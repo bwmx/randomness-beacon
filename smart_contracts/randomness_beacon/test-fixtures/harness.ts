@@ -37,7 +37,7 @@ type BeaconOptions = { capacity?: bigint; maxFutureRounds?: bigint; staleTimeout
 
 /** Shared by the load tests and the benchmark: a fresh beacon and helpers to put many requests on one round. */
 export async function createLoadSetup(algorand: AlgorandClient, sender: Address, options: BeaconOptions = {}) {
-  const { capacity = 128n, maxFutureRounds = 1000n, staleTimeout = 1000n, updatable = false } = options
+  const { capacity = 512n, maxFutureRounds = 1000n, staleTimeout = 1000n, updatable = false } = options
   const keys = keyPairFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i))
   const { appClient: beacon } = await algorand.client
     .getTypedAppFactory(RandomnessBeaconFactory, { defaultSender: sender })

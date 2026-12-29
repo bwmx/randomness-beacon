@@ -7,7 +7,7 @@ const sleep = vi.hoisted(() => vi.fn(async () => {}))
 vi.mock('node:timers/promises', () => ({ setTimeout: sleep }))
 
 const publicKey = Buffer.alloc(32, 1)
-const limits = { maxPendingRequests: 128n, maxFutureRounds: 100n, staleRequestTimeout: 1000n }
+const limits = { maxPendingRequests: 512n, maxFutureRounds: 100n, staleRequestTimeout: 1000n }
 const state = { publicKey: { asByteArray: () => publicKey }, ...limits }
 const getAll = vi.fn()
 const appClient = { appId: 123n, appAddress: 'app', state: { global: { getAll } } }

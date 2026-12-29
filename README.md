@@ -141,7 +141,7 @@ These are fixed at creation:
 | Variable                 | Default            | Meaning                                                    |
 | ------------------------ | ------------------ | ---------------------------------------------------------- |
 | `VRF_KEYPAIR_PUBLIC_KEY` | required           | Base64 VRF public key                                      |
-| `MAX_PENDING_REQUESTS`   | 128                | Open requests allowed, shared by every app                 |
+| `MAX_PENDING_REQUESTS`   | 512                | Open requests allowed, shared by every app                 |
 | `MAX_FUTURE_ROUNDS`      | 100                | How far ahead a request can target                         |
 | `STALE_REQUEST_TIMEOUT`  | 1000               | Rounds after the target before a request can be cleaned up |
 | `BEACON_APP_NAME`        | `RandomnessBeacon` | Name used to find an existing deployment                   |
