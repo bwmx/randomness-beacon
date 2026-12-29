@@ -9,7 +9,7 @@ import { algodProxy, daemons } from './test-fixtures/daemon'
 import { createLoadSetup, errorText, failure, FULFILL_FEE, LoadSetup, PROOF_FEE, SEND } from './test-fixtures/harness'
 
 describe('RandomnessBeacon edge cases and load on LocalNet', () => {
-  const localnet = algorandFixture({ testAccountFunding: algos(50) })
+  const localnet = algorandFixture({ testAccountFunding: algos(200) })
   beforeAll(initVrf)
   beforeEach(localnet.newScope)
 
@@ -23,8 +23,8 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
   })
   const submitProof = async (setup: LoadSetup, round: bigint) =>
     setup.beacon.send.submitProof({ ...(await setup.proofCall(round)), ...SEND })
-  const daemonEnv = async (setup: LoadSetup) => {
-    const relayer = await localnet.context.generateAccount({ initialFunds: algos(10), suppressLog: true })
+  const daemonEnv = async (setup: LoadSetup, initialFunds = algos(10)) => {
+    const relayer = await localnet.context.generateAccount({ initialFunds, suppressLog: true })
     return {
       BEACON_APP_ID: setup.beacon.appId.toString(),
       MANAGER_MNEMONIC: secretKeyToMnemonic(relayer.sk),
@@ -237,31 +237,34 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     expect(await balance(beacon.appAddress)).toBe(100_000n)
   })
 
-  test('a daemon serves a full 128-request round exactly once each and settles every microALGO', async () => {
+  test('a daemon holding 0.1 spendable ALGO serves a full 512-request round exactly once each, to the microALGO', async () => {
     const setup = await setupWith()
     const { beacon, costs } = setup
-    const callers = await Promise.all([0, 1].map(() => setup.newCaller(64)))
-    const round = (await setup.lastRound()) + 8n
+    const callers = await Promise.all(Array.from({ length: 8 }, () => setup.newCaller(64)))
+    const round = (await setup.lastRound()) + 20n
     await setup.requestOn(round, callers, 64)
-    expect(await beacon.state.global.totalPendingRequests()).toBe(128n)
+    expect(await beacon.state.global.totalPendingRequests()).toBe(512n)
     const { logs, start, waitFor, stop } = daemons()
     try {
-      start(await daemonEnv(setup))
+      // The balance the daemon asks for: 0.1 ALGO on top of the account's minimum.
+      start(await daemonEnv(setup, algos(0.2)))
       await waitFor('daemon started')
       await setup.advanceTo(round)
       await expect.poll(() => beacon.state.global.totalPendingRequests(), { timeout: 30_000, interval: 100 }).toBe(0n)
     } finally {
       await stop()
     }
-    expect(await Promise.all(callers.map((caller) => caller.state.global.totalFulfilled()))).toEqual([64n, 64n])
+    expect(await Promise.all(callers.map((caller) => caller.state.global.totalFulfilled()))).toEqual(
+      callers.map(() => 64n),
+    )
     const completed = logs.filter((log) => log.msg === 'Request completed').map((log) => String(log.requestId))
-    expect(new Set(completed).size).toBe(128)
-    expect(completed).toHaveLength(128)
+    expect(new Set(completed).size).toBe(512)
+    expect(completed).toHaveLength(512)
     expect(logs.filter((log) => log.level >= 50)).toEqual([])
     // A proof grouped with 15 fulfillments needs no op-ups, so it cost 2 fees. The requests share the rest to the last
     // microALGO, though it does not divide evenly.
     const received = await Promise.all(callers.map(async (caller) => (await balance(caller.appAddress)) - 100_000n))
-    expect(received[0] + received[1]).toBe(128n * (costs.boxMbr + PROOF_FEE) - 2_000n)
+    expect(received.reduce((sum, amount) => sum + amount)).toBe(512n * (costs.boxMbr + PROOF_FEE) - 2_000n)
     expect(await balance(beacon.appAddress)).toBe(100_000n)
   }, 60_000)
 
@@ -286,6 +289,32 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     }
     expect(await beacon.state.global.totalPendingRequests()).toBe(6n)
     expect(logs.filter((log) => log.msg === 'Proof failed')).toEqual([])
+  }, 60_000)
+
+  test('requests whose delivery misses its validity window are delivered later, not reported as failed', async () => {
+    const setup = await setupWith()
+    const caller = await setup.newCaller(20)
+    const round = (await setup.lastRound()) + 6n
+    await setup.requestOn(round, [caller], 20)
+    const proxy = await algodProxy()
+    const { logs, start, stop } = daemons()
+    const logged = (msg: string) => logs.filter((log) => log.msg === msg)
+    try {
+      start({ ...(await daemonEnv(setup)), ALGOD_PORT: proxy.port, LOG_LEVEL: 'debug' })
+      const before = await setup.advanceTo(round - 1n)
+      await expect.poll(() => logged('Polled').some((log) => BigInt(log.lastRound!) >= before)).toBe(true)
+      // The 5 requests that do not fit in the proof's group may land within 3 rounds. Pass those while algod is slow.
+      proxy.setFaults(() => 'slow')
+      await setup.advanceTo(round + 5n)
+      proxy.setFaults(() => undefined)
+      await expect.poll(() => caller.state.global.totalFulfilled(), { timeout: 30_000, interval: 100 }).toBe(20n)
+      await expect.poll(() => logged('Request completed').length).toBe(20)
+      expect(logged('Request failed')).toEqual([])
+      // They did miss it.
+      expect(logged('Fulfilling behind the proof failed; retrying after it')).not.toEqual([])
+    } finally {
+      await stop().finally(proxy.close)
+    }
   }, 60_000)
 
   test('two competing daemons serve each request once, and both keep running', async () => {

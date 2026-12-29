@@ -1,8 +1,9 @@
 import { AlgorandClient, microAlgo, prepareGroupForSending } from '@algorandfoundation/algokit-utils'
+import { getABIDecodedValue } from '@algorandfoundation/algokit-utils/types/app-arc56'
 import { init as initVrf, prove } from '@bwmx/algorand-vrf-utils-ts'
 import { assignGroupID, encodeUint64, makeBasicAccountTransactionSigner } from 'algosdk'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { connect, retrying, transient } from './algod'
+import { connect, expired, retrying, transient } from './algod'
 import { RandomnessBeaconClient, RandomnessRequest, RoundState } from './clients/RandomnessBeaconClient'
 import { loadConfig } from './config'
 import logger, { describe, errorCode, failedIndex } from './logger'
@@ -19,12 +20,18 @@ import {
 } from './plan'
 
 const LOW_BALANCE = microAlgo(100_000)
+/**
+ * How many requests' prepaid proof fees a proof may spend. One covers it at the minimum fee; more leaves room for
+ * congestion. Simulating a group takes its maximum fees from our balance, so with 15 fulfillments this must stay within
+ * LOW_BALANCE however many requests wait on the round.
+ */
+const MAX_PROOF_SHARES = 4
 const SEND = { populateAppCallResources: true, coverAppCallInnerTransactionFees: true }
 const REQUESTS_PREFIX = Buffer.from('requests')
 const ROUNDS_PREFIX = Buffer.from('rounds')
 const boxName = (prefix: Buffer, id: bigint) => Buffer.concat([prefix, encodeUint64(id)])
 const isProven = (state?: RoundState) => !!state?.output.some((byte) => byte !== 0)
-/** A box deleted between listing and reading it (fulfilled or cancelled meanwhile) reads as absent. */
+/** A round's box is deleted with its last request, which can happen before we read it. */
 const absent = (err: unknown) => {
   if ((err as { response?: { status?: number } }).response?.status === 404) return undefined
   throw err
@@ -85,7 +92,7 @@ async function main(signal: AbortSignal) {
   const failures = new Map<string, { count: number; retryAt: bigint }>()
   let health = new Map<string, string>()
 
-  // Boxes are read once: a request box never changes after creation, and a proven round stays proven until its
+  // Boxes are decoded once: a request box never changes after creation, and a proven round stays proven until its
   // box is deleted. The request set is re-listed only when totalRequests or totalPendingRequests changes, and
   // unproven past rounds are re-read only when totalProofs does.
   const requests = new Map<bigint, RandomnessRequest>()
@@ -224,6 +231,14 @@ async function main(signal: AbortSignal) {
   ): Promise<void> {
     const roundBox = boxName(ROUNDS_PREFIX, proofCall.args.round)
     const calls = batch.map(fulfillCall)
+    const afterProof = async (err: unknown) => {
+      const requestIds = batch.map(([id]) => String(id))
+      logger.debug(
+        { requestIds, lastRound, error: describe(err) },
+        'Fulfilling behind the proof failed; retrying after it',
+      )
+      if (await confirmed) await fulfillBatch(batch, lastRound)
+    }
     // Fill the proof's references, so that everything the fulfillments touch is referenced by their own transactions.
     const group = beacon.newGroup().submitProof({ ...proofCall, boxReferences: Array(8).fill(roundBox) })
     calls.forEach((call, i) => {
@@ -246,9 +261,9 @@ async function main(signal: AbortSignal) {
         .slice(1)
         .map(({ txn }) => txn)
     } catch (err) {
-      // Not the requests' fault: the node had a bad moment, or the proof (transaction 0) has landed already.
-      if (transient(err) || failedIndex(err) === 0)
-        return (await confirmed) ? fulfillBatch(batch, lastRound) : undefined
+      // Not the requests' fault: the node had a bad moment, the chain has passed their short validity window, or the
+      // proof (transaction 0) has landed already.
+      if (transient(err) || expired(err) || failedIndex(err) === 0) return afterProof(err)
       if (batch.length === 1) {
         const [pending] = batch
         failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
@@ -268,12 +283,7 @@ async function main(signal: AbortSignal) {
       const confirmedRound = await confirm(signed, txns[0].txID(), lastRound + BEHIND_VALIDITY_WINDOW)
       batch.forEach((pending, i) => completed(pending, lastRound, txns[i].txID(), confirmedRound))
     } catch (err) {
-      const requestIds = batch.map(([id]) => String(id))
-      logger.debug(
-        { requestIds, lastRound, error: describe(err) },
-        'Fulfilling behind the proof failed; retrying after it',
-      )
-      if (await confirmed) await fulfillBatch(batch, lastRound)
+      await afterProof(err)
     }
   }
 
@@ -290,8 +300,7 @@ async function main(signal: AbortSignal) {
       ])
       const proofCall: ProofCall = {
         args: { round, proof: prove(vrfSecretKey!, block.header.seed).proof },
-        // Never pay more than the round's prepaid proof fees (the sum of its requests' shares), paid back to us.
-        maxFee: microAlgo(waiting.reduce((sum, [, request]) => sum + request.proofFee, 0n)),
+        maxFee: microAlgo(waiting.slice(0, MAX_PROOF_SHARES).reduce((sum, [, request]) => sum + request.proofFee, 0n)),
         // Land in the next block: the AVM reads the seed of a committed round below FirstValid.
         firstValidRound: lastRound + 1n,
         validityWindow: PROOF_VALIDITY_WINDOW,
@@ -375,6 +384,28 @@ async function main(signal: AbortSignal) {
     return rounds
   }
 
+  /** Every pending request, contents included, in one call: hosted nodes limit how many we may make. */
+  async function listRequests() {
+    const found = new Map<bigint, RandomnessRequest>()
+    let next: string | undefined
+    do {
+      const page = await algod
+        .getApplicationBoxes(beaconAppId)
+        .prefix(REQUESTS_PREFIX)
+        .include('values')
+        .next(next)
+        .do()
+      for (const { name, value } of page.boxes) {
+        const id = Buffer.from(name).readBigUInt64BE(REQUESTS_PREFIX.length)
+        const decode = () =>
+          getABIDecodedValue(value!, 'RandomnessRequest', beacon.appSpec.structs) as RandomnessRequest
+        found.set(id, requests.get(id) ?? decode())
+      }
+      next = page.nextToken
+    } while (next)
+    return found
+  }
+
   let seen = { requests: 0n, proofs: 0n }
   let refreshed = 0n
   async function refresh() {
@@ -391,24 +422,11 @@ async function main(signal: AbortSignal) {
 
     const listing = `${current.totalRequests}:${current.totalPendingRequests}`
     if (listing !== listed) {
-      const names = current.totalPendingRequests ? await algorand.app.getBoxNames(beaconAppId) : []
-      const ids = new Set(
-        names
-          .map(({ nameRaw }) => Buffer.from(nameRaw))
-          .filter((name) => name.length === 16 && name.subarray(0, 8).equals(REQUESTS_PREFIX))
-          .map((name) => name.readBigUInt64BE(8)),
-      )
+      const found = current.totalPendingRequests ? await listRequests() : new Map<bigint, RandomnessRequest>()
       // Only a complete listing can tell that a request is gone; a node that is behind may not list a new one yet.
-      const complete = BigInt(ids.size) === current.totalPendingRequests
-      if (complete) for (const id of requests.keys()) if (!ids.has(id)) requests.delete(id)
-      await Promise.all(
-        [...ids]
-          .filter((id) => !requests.has(id))
-          .map(async (id) => {
-            const request = await beacon.state.box.requests.value(id).catch(absent)
-            if (request) requests.set(id, request)
-          }),
-      )
+      const complete = BigInt(found.size) === current.totalPendingRequests
+      if (complete) for (const id of requests.keys()) if (!found.has(id)) requests.delete(id)
+      for (const [id, request] of found) requests.set(id, request)
       listed = complete ? listing : ''
     }
     const waiting = byRound()

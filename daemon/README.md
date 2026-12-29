@@ -33,6 +33,9 @@ Set these in the environment, or in `daemon/.env` when using `pnpm run daemon:de
 The beacon reimburses proofs and deliveries, but the account pays the fees first. Keep more than 0.1 ALGO spendable.
 Fees above the network minimum, as during congestion, are not reimbursed.
 
+Use a node that allows at least 100 calls a second: a round with 512 requests needs that to be delivered without delay.
+At about 30 a second it took one or two rounds longer, and at 5 a round with 128 requests was never delivered.
+
 A fallback from a different provider is recommended. The daemon won't start if the nodes are on different networks. A
 fallback that doesn't answer at startup isn't used until the next restart. `ALGOD_TOKEN` is never sent to fallbacks.
 

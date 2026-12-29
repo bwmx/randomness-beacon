@@ -29,7 +29,7 @@ export function readSettings() {
   return {
     publicKey,
     limits: {
-      maxPendingRequests: envUint('MAX_PENDING_REQUESTS', 128n),
+      maxPendingRequests: envUint('MAX_PENDING_REQUESTS', 512n),
       maxFutureRounds: envUint('MAX_FUTURE_ROUNDS', 100n),
       // A longer timeout delays cancellation after the block seed is no longer readable.
       staleRequestTimeout: envUint('STALE_REQUEST_TIMEOUT', 1000n),

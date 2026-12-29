@@ -43,12 +43,20 @@ function unavailable(err: unknown): boolean {
   )
 }
 
+/** How the ledger reports a transaction outside its validity window: the round, then the window's first and last. */
+const DEAD = /txn dead: round (\d+) outside of (\d+)--(\d+)/
+
+/** The chain has passed the transaction's validity window. Nothing is wrong with it: one with a new window can succeed. */
+export function expired(err: unknown): boolean {
+  const dead = DEAD.exec(messages(err))
+  return !!dead && BigInt(dead[1]) > BigInt(dead[3])
+}
+
 /** The node is at fault (unavailable, or behind the round in question), not the request: repeating it can succeed. */
 export function transient(err: unknown): boolean {
   const text = messages(err)
-  // Simulation reports a round the node has not reached as the transaction failing, so check that first. The same
-  // message about a round after the validity window means the transaction expired.
-  const dead = /txn dead: round (\d+) outside of (\d+)--/.exec(text)
+  // Simulation reports a round the node has not reached as the transaction failing, so check that first.
+  const dead = DEAD.exec(text)
   if (dead) return BigInt(dead[1]) < BigInt(dead[2])
   if (/logic eval error|simulate in transaction/.test(text)) return false
   return /failed to retrieve information from the ledger|ledger does not have entry/.test(text) || unavailable(err)

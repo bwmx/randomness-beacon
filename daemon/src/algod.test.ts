@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { test, type TestContext } from 'node:test'
-import { connect, retrying, transient } from './algod'
+import { connect, expired, retrying, transient } from './algod'
 
 type Handler = (request: IncomingMessage, response: ServerResponse, call: number) => void
 
@@ -119,13 +119,16 @@ test('connect refuses nodes on different networks and leaves out one it cannot c
   await assert.rejects(connect([down.config, down.config]), /No algod node answered/)
 })
 
-test("transient tells the node's faults from the transaction's", () => {
+test("transient and expired tell the node's faults and late sends from the transaction's own", () => {
   const simulated = (message: string) =>
     Object.assign(new Error('Runtime error when executing Beacon'), {
       cause: new Error(`Error resolving execution info via simulate in transaction 0: ${message}`),
     })
   assert.equal(transient(simulated('txn dead: round 187 outside of 188--198')), true) // the node is behind
-  assert.equal(transient(simulated('txn dead: round 199 outside of 188--198')), false) // expired
+  assert.equal(transient(simulated('txn dead: round 199 outside of 188--198')), false) // too late
+  assert.equal(expired(simulated('txn dead: round 199 outside of 188--198')), true)
+  assert.equal(expired(simulated('txn dead: round 187 outside of 188--198')), false)
+  assert.equal(expired(simulated('logic eval error: err opcode executed. "ERR:Paused"')), false)
   assert.equal(transient(simulated('logic eval error: err opcode executed. "ERR:Paused"')), false)
   assert.equal(transient(new Error('Transaction rejected: overspend')), false)
   const refused = Object.assign(new Error('failed to retrieve information from the ledger'), {

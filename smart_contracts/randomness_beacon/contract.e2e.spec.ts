@@ -477,7 +477,7 @@ describe('RandomnessBeacon on LocalNet', () => {
     const { ids, round } = await requestTogether(setup, callers)
     const proxy = await algodProxy()
     const { logs, start, stop } = daemons()
-    const boxReads = () => proxy.paths.filter((path) => path.includes('/box?')).length
+    const boxReads = () => proxy.paths.filter((path) => /\/box(es)?\?/.test(path)).length
     const polledAt = (target: bigint) =>
       expect
         .poll(() => logs.some((log) => log.msg === 'Polled' && BigInt(log.lastRound!) >= target), { timeout: 15_000 })
