@@ -63,10 +63,18 @@ Run a beacon on LocalNet. You need Node.js 22.12+, pnpm 12.6, Docker and the
 Start from [`example-caller.algo.ts`](smart_contracts/randomness_beacon/contracts/example-caller.algo.ts), a small
 requester app that covers all four steps:
 
-1. **Request.** Call `createRequest(requesterAddress, round, payment)` from your app in an inner transaction, paying the
-   beacon at least `getCosts()`. It returns a request ID. Take the target round as an argument and have the caller pass
-   one a few rounds ahead, such as the last round + 5. Computing it from `Global.round` works on LocalNet but fails on
-   real networks with `invalid Box reference`, because the beacon's box for that round must be referenced in advance.
+1. **Request.** Call `createRequest(requesterAddress, round, nonce, payment)` from your app in an inner transaction,
+   paying the beacon at least `getCosts()`. It returns a request ID. Take the target round as an argument and have the
+   caller pass one a few rounds ahead, such as the last round + 5. Computing it from `Global.round` works on LocalNet
+   but fails on real networks with `invalid Box reference`, because the beacon's box for that round must be referenced
+   in advance.
+
+   The `nonce` tells apart requests by your app for the same address and round. Use 0 if there is only ever one, or have
+   the caller pass a random number. Don't use a counter in your app's state: concurrent requests would then invalidate
+   each other's box references. The request ID is the first 8 bytes, as a big-endian `uint64`, of
+   `sha256(itob(yourAppId) ‖ requesterAddress ‖ itob(round) ‖ itob(nonce))`. IDs use all 64 bits, so don't handle them
+   as JavaScript numbers.
+
 2. **Receive.** Implement the callback. Check the caller and the request before using the output:
 
    ```ts
@@ -154,6 +162,7 @@ The beacon logs `ERR:<code>` ([ARC-65](https://arc.algorand.foundation/ARCs/arc-
 | `RoundNotFuture`, `RoundTooFar`                                     | The target round has passed, or is too far ahead       |
 | `CallerNotApp`                                                      | Requests must come from an app, not an account         |
 | `InvalidPayment`                                                    | The payment is below `getCosts()` or not to the beacon |
+| `DuplicateRequest`                                                  | A pending request has the same address, round, nonce   |
 | `UnknownRequest`                                                    | No pending request has this ID                         |
 | `NotRequesterApp`                                                   | Only the app that made the request can cancel it       |
 | `NotStale`                                                          | `staleRequestTimeout` has not passed yet               |
