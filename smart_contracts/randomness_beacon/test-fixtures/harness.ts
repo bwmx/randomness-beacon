@@ -51,6 +51,7 @@ export async function createLoadSetup(algorand: AlgorandClient, sender: Address,
   const { algod } = algorand.client
 
   let callers = 0
+  let nonce = 0n
   /** A requester app holding enough to pay for `requests` requests. */
   async function newCaller(requests: number) {
     const note = `load-caller-${callers++}` // identical transactions in one block would share an ID
@@ -79,11 +80,12 @@ export async function createLoadSetup(algorand: AlgorandClient, sender: Address,
       for (const [j, { caller, size }] of calls.slice(i, i + 16).entries()) {
         group.addAppCallMethodCall(
           await caller.params.requestMany({
-            args: { round, count: size, payment },
+            args: { round, count: size, payment, nonce },
             maxFee: microAlgos(1_000 * (2 * size + 1)),
             note: `load-${i + j}`,
           }),
         )
+        nonce += BigInt(size)
       }
       await group.send(SEND)
     }

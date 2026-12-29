@@ -86,7 +86,7 @@ async function main(signal: AbortSignal) {
   let health = new Map<string, string>()
 
   // Boxes are read once: a request box never changes after creation, and a proven round stays proven until its
-  // box is deleted. The request set is re-listed only when nextRequestId or totalPendingRequests changes, and
+  // box is deleted. The request set is re-listed only when totalRequests or totalPendingRequests changes, and
   // unproven past rounds are re-read only when totalProofs does.
   const requests = new Map<bigint, RandomnessRequest>()
   const proven = new Set<bigint>()
@@ -123,8 +123,9 @@ async function main(signal: AbortSignal) {
     args: { requestId },
     maxFee: microAlgo(request.costs.fees - request.proofFee),
   })
+  // IDs use all 64 bits: as JSON numbers, most log tools would round them.
   const requestContext = ([requestId, request]: Pending, lastRound: bigint) => ({
-    requestId,
+    requestId: String(requestId),
     requesterAppId: request.requesterAppId,
     round: request.round,
     lastRound,
@@ -204,7 +205,7 @@ async function main(signal: AbortSignal) {
         } else failed(`request:${pending[0]}`, lastRound, requestContext(pending, lastRound), 'Request failed', err)
         return
       }
-      const requestIds = batch.map(([id]) => id)
+      const requestIds = batch.map(([id]) => String(id))
       logger.debug({ requestIds, lastRound, error: describe(err) }, 'Grouped fulfillment failed; sending each alone')
       await Promise.all(batch.map((pending) => fulfillBatch([pending], lastRound)))
     }
@@ -267,7 +268,7 @@ async function main(signal: AbortSignal) {
       const confirmedRound = await confirm(signed, txns[0].txID(), lastRound + BEHIND_VALIDITY_WINDOW)
       batch.forEach((pending, i) => completed(pending, lastRound, txns[i].txID(), confirmedRound))
     } catch (err) {
-      const requestIds = batch.map(([id]) => id)
+      const requestIds = batch.map(([id]) => String(id))
       logger.debug(
         { requestIds, lastRound, error: describe(err) },
         'Fulfilling behind the proof failed; retrying after it',
@@ -329,7 +330,7 @@ async function main(signal: AbortSignal) {
           const dropped = batch.filter(([, request]) => app === undefined || request.requesterAppId === app)
           batch = batch.filter((pending) => !dropped.includes(pending))
           following.push(...behind(dropped))
-          const requestIds = dropped.map(([id]) => id)
+          const requestIds = dropped.map(([id]) => String(id))
           logger.debug({ ...context, requestIds, error: describe(err) }, 'Grouped fulfillment failed; retrying without')
         }
       }
@@ -382,13 +383,13 @@ async function main(signal: AbortSignal) {
       beacon.state.global.getAll(),
       algorand.account.getInformation(relayer.addr).catch(() => undefined), // only a warning needs it
     ])
-    if (current.nextRequestId! < seen.requests || current.totalProofs! < seen.proofs) {
+    if (current.totalRequests! < seen.requests || current.totalProofs! < seen.proofs) {
       logger.debug({ lastRound }, 'Node is behind; keeping the state already read')
       return
     }
-    seen = { requests: current.nextRequestId!, proofs: current.totalProofs! }
+    seen = { requests: current.totalRequests!, proofs: current.totalProofs! }
 
-    const listing = `${current.nextRequestId}:${current.totalPendingRequests}`
+    const listing = `${current.totalRequests}:${current.totalPendingRequests}`
     if (listing !== listed) {
       const names = current.totalPendingRequests ? await algorand.app.getBoxNames(beaconAppId) : []
       const ids = new Set(
@@ -451,7 +452,12 @@ async function main(signal: AbortSignal) {
             : age > staleTimeout
               ? 'Request can be cancelled; its round has not been proven'
               : 'Request is aging; investigate proof submission or requester-app expiry',
-        { requestId, requesterAppId: request.requesterAppId, age, expiryAfterRound: request.round + staleTimeout },
+        {
+          requestId: String(requestId),
+          requesterAppId: request.requesterAppId,
+          age,
+          expiryAfterRound: request.round + staleTimeout,
+        },
       )
     }
     for (const issue of health.keys()) {
