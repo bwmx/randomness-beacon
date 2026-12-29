@@ -33,14 +33,15 @@ export class LoadCaller extends Contract implements IRandomnessBeaconRequester {
     this.callbackHashes.value = callbackHashes
   }
 
-  /** Creates `count` requests on `round`, each paying the beacon `payment` microALGO. */
-  requestMany(round: uint64, count: uint64, payment: uint64): void {
-    for (const _ of urange(count)) {
+  /** Creates `count` requests on `round`, each paying the beacon `payment` microALGO; uses nonces from `nonce`. */
+  requestMany(round: uint64, count: uint64, payment: uint64, nonce: uint64): void {
+    for (const i of urange(count)) {
       arc4.abiCall<typeof RandomnessBeacon.prototype.createRequest>({
         appId: this.beaconApp.value,
         args: [
           new arc4.Address(Txn.sender),
           round,
+          nonce + i,
           itxn.payment({ receiver: this.beaconApp.value.address, amount: payment, fee: 0 }),
         ],
         fee: 0,

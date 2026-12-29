@@ -57,7 +57,8 @@ export class ExampleCaller extends Contract implements IRandomnessBeaconRequeste
     })
     const request = arc4.abiCall<typeof RandomnessBeacon.prototype.createRequest>({
       appId: this.beaconApp.value,
-      args: [new arc4.Address(Txn.sender), targetRound, feePayment],
+      // One request at a time needs no nonce. An app with several per user and round takes one from the caller.
+      args: [new arc4.Address(Txn.sender), targetRound, 0, feePayment],
       fee: 0,
     })
     this.requestId.value = request.returnValue
