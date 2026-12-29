@@ -6,7 +6,6 @@
   "main": "smart_contracts/index.ts",
   "scripts": {
     "build": "algokit compile ts smart_contracts --output-source-map --out-dir artifacts && algokit generate client smart_contracts/artifacts --output {app_spec_dir}/{contract_name}Client.ts",
-    "deploy": "ts-node-dev --transpile-only --watch .env -r dotenv/config smart_contracts/index.ts",
     "deploy:ci": "ts-node --transpile-only -r dotenv/config smart_contracts/index.ts",
     "lint": "oxlint smart_contracts daemon/src daemon/scripts",
     "lint:fix": "oxlint --fix smart_contracts daemon/src daemon/scripts",
@@ -40,7 +39,6 @@
   },
   "devDependencies": {
     "@algorandfoundation/algokit-client-generator": "^6.0.0",
-    "@algorandfoundation/algokit-utils-debug": "^1.0.4",
     "@algorandfoundation/algorand-typescript-testing": "^1.0.1",
     "@algorandfoundation/puya-ts": "^1.0.1",
     "@rollup/plugin-typescript": "^12.1.2",
@@ -51,7 +49,6 @@
     "oxfmt": "0.71.0",
     "oxlint": "1.86.0",
     "ts-node": "^10.9.2",
-    "ts-node-dev": "^2.0.0",
     "typescript": "^5.9.3",
     "vitest": "4.1.11"
   },

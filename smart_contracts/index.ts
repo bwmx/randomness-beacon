@@ -1,18 +1,5 @@
-import { Config } from '@algorandfoundation/algokit-utils'
-import { registerDebugEventHandlers } from '@algorandfoundation/algokit-utils-debug'
-import { consoleLogger } from '@algorandfoundation/algokit-utils/types/logging'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-
-// Uncomment the traceAll option to enable auto generation of AVM Debugger compliant sourceMap and simulation trace file for all AVM calls.
-// Learn more about using AlgoKit AVM Debugger to debug your TEAL source codes and inspect various kinds of Algorand transactions in atomic groups -> https://github.com/algorandfoundation/algokit-avm-vscode-Debugger
-
-Config.configure({
-  logger: consoleLogger,
-  debug: true,
-  //  traceAll: true,
-})
-registerDebugEventHandlers()
 
 // base directory
 const baseDir = path.resolve(__dirname)
