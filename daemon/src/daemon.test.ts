@@ -4,6 +4,7 @@ import { generateAccount, secretKeyToMnemonic } from 'algosdk'
 import { AlgorandClient } from '@algorandfoundation/algokit-utils'
 import { init, keyPairFromSeed, prove, verify } from '@bwmx/algorand-vrf-utils-ts'
 import { spawnSync } from 'node:child_process'
+import { connect } from './algod'
 import { loadConfig } from './config'
 import { errorCode, failedIndex } from './logger'
 import { canProve, chunk, retryDelay, roundsToCheck } from './plan'
@@ -178,6 +179,31 @@ test('loadConfig validates HTTP(S) URLs and optional ports', () => {
   }
 })
 
+test('loadConfig reads fallback nodes and never gives them the main token', () => {
+  const load = (env: NodeJS.ProcessEnv) => loadConfig({ ...validEnv, ALGOD_TOKEN: 'main', ...env }).algodFallbacks
+  assert.deepEqual(load({}), [])
+  assert.deepEqual(load({ ALGOD_FALLBACK_SERVERS: 'https://a.example, http://b.example:4001/algod' }), [
+    { server: 'https://a.example', token: '' },
+    { server: 'http://b.example:4001/algod', token: '' },
+  ])
+  assert.deepEqual(
+    load({ ALGOD_FALLBACK_SERVERS: 'https://a.example,https://b.example', ALGOD_FALLBACK_TOKENS: ',b' }),
+    [
+      { server: 'https://a.example', token: '' },
+      { server: 'https://b.example', token: 'b' },
+    ],
+  )
+  for (const servers of ['a.example', 'https://a.example,', 'https://user:secret@a.example']) {
+    assert.throws(() => load({ ALGOD_FALLBACK_SERVERS: servers }), /ALGOD_FALLBACK_SERVERS must be/)
+  }
+  for (const env of [
+    { ALGOD_FALLBACK_TOKENS: 'a' },
+    { ALGOD_FALLBACK_SERVERS: 'https://a.example', ALGOD_FALLBACK_TOKENS: 'a,b' },
+  ]) {
+    assert.throws(() => load(env), /ALGOD_FALLBACK_TOKENS must have/)
+  }
+})
+
 test('algod-only configuration preserves URL ports and paths, handles tokenless RPC, and creates no KMD/Indexer', async (t) => {
   const requests: { url: string; token: string | null }[] = []
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
@@ -190,7 +216,7 @@ test('algod-only configuration preserves URL ports and paths, handles tokenless 
     [{ ALGOD_PORT: '4001', ALGOD_TOKEN: 'test-token' }, '4001', 'test-token'],
   ] as const) {
     const { algodConfig } = loadConfig({ ...validEnv, ALGOD_SERVER: 'https://custom-rpc.example:4443/algod', ...env })
-    const client = AlgorandClient.fromConfig({ algodConfig })
+    const client = AlgorandClient.fromClients({ algod: await connect([algodConfig]) })
     assert.equal(client.client.indexerIfPresent, undefined)
     assert.throws(() => client.client.kmd, /no Kmd configured/)
     await client.client.algod.healthCheck().do()

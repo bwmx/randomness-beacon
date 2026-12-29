@@ -26,6 +26,7 @@ import {
   BOX_CREATE_COST,
   ERR_CALLER_NOT_APP,
   ERR_CAPACITY_EXHAUSTED,
+  ERR_DUPLICATE_REQUEST,
   ERR_INVALID_PAYMENT,
   ERR_INVALID_PROOF,
   ERR_NO_REQUESTS_FOR_ROUND,
@@ -61,8 +62,8 @@ import {
   VrfPublicKey,
 } from './types.algo'
 
-/* opcodes vrf_verify needs */
-const VRF_BUDGET: uint64 = 5700
+/* vrf_verify costs 5700; the rest of submitProof after the top-up runs in what is left (about 70 opcodes) */
+const VRF_BUDGET: uint64 = 5800
 /* prepaid per request for submitProof: app call + up to 8 op-up inner calls for vrf_verify + proof fee payment */
 const PROOF_TXNS: uint64 = 10
 /* fulfillRequest: app call + callback inner call + fee payment + box deposit refund */
@@ -72,8 +73,8 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   /* the public key used to verify VRF proofs */
   publicKey = GlobalState<VrfPublicKey>({ key: 'publicKey' })
 
-  /* the next requestId index, useful for tracking. set to 1 initially */
-  nextRequestId = GlobalState<uint64>({ key: 'nextRequestId', initialValue: 1 })
+  /* number of requests ever created: lets relayers notice a new one without listing boxes */
+  totalRequests = GlobalState<uint64>({ key: 'totalRequests', initialValue: 0 })
 
   /* box map of randomness requests */
   requests = BoxMap<uint64, RandomnessRequest>({ keyPrefix: 'requests' })
@@ -112,7 +113,7 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
    * Deletes a requests box, decrements the totalPendingRequests and releases the request's round box share
    * @param requestId request to delete
    * @param round the request's target round
-   * @param withdrawnProofFee proof fee leaving the round's proofFees (cancellation refunds it)
+   * @param withdrawnProofFee the request's part of the round's proofFees, which leaves with it
    */
   private _deleteRequest(requestId: uint64, round: uint64, withdrawnProofFee: uint64): void {
     // decrement pending requests
@@ -133,6 +134,14 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
     }
   }
 
+  /**
+   * One request's share of the proof fees its round prepaid but did not spend. Dividing what is left by who is left
+   * gives the rounding remainder to the later requests, so the shares always add up to the whole.
+   */
+  private _unspentProofFee(state: RoundState): uint64 {
+    return (state.proofFees - state.proofCost) / state.pending
+  }
+
   /** Binds the shared round output to one request; every input is fixed when the request is created. */
   private _randomness(requestId: uint64, request: RandomnessRequest, output: VrfOutput): Randomness {
     return op.sha256(
@@ -145,17 +154,14 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   }
 
   /**
-   * Gets and increments the next request ID
-   * @returns the next available request ID
-   * @description increments the nextRequestId global state + 1
+   * Derives a request's ID from what its sender knows before signing. The ID names the request's box, which the
+   * transaction must reference in advance: an ID from a counter would make concurrent requests invalidate each other.
    */
-  private _getNextRequestId(): uint64 {
-    // get the current value
-    const requestId = this.nextRequestId.value
-    // increment on global state
-    this.nextRequestId.value += 1
-
-    return requestId
+  private _requestId(requesterAppId: uint64, requesterAddress: arc4.Address, round: uint64, nonce: uint64): uint64 {
+    const digest = op.sha256(
+      op.itob(requesterAppId).concat(requesterAddress.bytes).concat(op.itob(round)).concat(op.itob(nonce)),
+    )
+    return op.extractUint64(digest, 0)
   }
 
   /**
@@ -209,25 +215,28 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   /*
    * Internal function to create a request box and store the request
    */
-  private _createRequest(request: RandomnessRequest): uint64 {
-    // get next available requestId
-    const requestId = this._getNextRequestId()
+  private _createRequest(requestId: uint64, request: RandomnessRequest): void {
     // store request in box
     this.requests(requestId).value = clone(request)
     // increment the total pending requests
     this.totalPendingRequests.value += 1
-    // return requestId
-    return requestId
+    this.totalRequests.value += 1
   }
 
   /**
    *
    * @param requesterAddress who the request is on behalf of?
    * @param round the round to request the randomness for
+   * @param nonce any number not already used for the same app, requesterAddress and round
    * @param costsPayment payment covering txnFees + boxCost
    * @returns a unique request ID to be used to identify the request
    */
-  public createRequest(requesterAddress: arc4.Address, round: uint64, costsPayment: gtxn.PaymentTxn): uint64 {
+  public createRequest(
+    requesterAddress: arc4.Address,
+    round: uint64,
+    nonce: uint64,
+    costsPayment: gtxn.PaymentTxn,
+  ): uint64 {
     // when not paused, users can create new requests
     this.whenNotPaused()
     // ensure there is capacity for more pending requests
@@ -240,6 +249,9 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
     const callerAppId = Global.callerApplicationId
     // this method should only be callable by app inner txns
     loggedAssert(callerAppId !== 0, ERR_CALLER_NOT_APP)
+    // a finished request's round has passed, so only a pending one can have the same ID
+    const requestId = this._requestId(callerAppId, requesterAddress, round, nonce)
+    loggedAssert(!this.requests(requestId).exists, ERR_DUPLICATE_REQUEST)
     // get minimimum expected fees and costs
     const { fees, boxMbr } = this.getCosts()
     // ensure costsPayment covers fees and boxcost (box storage cost will be refunded)
@@ -280,7 +292,7 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
     }
 
     // create new request, store box, update state etc
-    const requestId = this._createRequest(r)
+    this._createRequest(requestId, r)
 
     // emit created event
     emit<RequestCreated>({
@@ -383,13 +395,13 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
     const state = clone(this.rounds(request.round).value)
     const output = state.output
     loggedAssert(output !== op.bzero(64), ERR_ROUND_NOT_PROVEN)
-    // this request's share of the proof fees its round prepaid but did not spend
-    const proofRefund: uint64 = (request.proofFee * (state.proofFees - state.proofCost)) / state.proofFees
+    const unspentProofFee = this._unspentProofFee(state)
+    const refund: uint64 = request.costs.boxMbr + unspentProofFee
     const randomness = this._randomness(requestId, request, output)
 
     arc4.abiCall<typeof RandomnessBeaconRequesterStub.prototype.fulfillRandomness>({
       appId: request.requesterAppId,
-      args: [requestId, request.requesterAddress, randomness],
+      args: [requestId, request.requesterAddress, randomness, refund],
       fee: 0,
     })
 
@@ -403,12 +415,12 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
       })
       .submit()
 
-    // Release storage before refunding the requester app; users claim from that app separately.
-    this._deleteRequest(requestId, request.round, 0)
+    // Release storage before paying the requester app the refund its callback was told of; users claim from that app.
+    this._deleteRequest(requestId, request.round, unspentProofFee)
     itxn
       .payment({
         receiver: Application(request.requesterAppId).address,
-        amount: request.costs.boxMbr + proofRefund,
+        amount: refund,
         note: NOTE_BOX_MBR_REFUND,
         fee: 0,
       })
@@ -433,7 +445,8 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
   public evictRequest(requestId: uint64): void {
     loggedAssert(this.requests(requestId).exists, ERR_UNKNOWN_REQUEST)
     const request = clone(this.requests(requestId).value)
-    const output = this.rounds(request.round).value.output
+    const state = clone(this.rounds(request.round).value)
+    const output = state.output
     // unproven requests stay the requester app's to cancel, so eviction cannot race its expiry path
     loggedAssert(output !== op.bzero(64), ERR_ROUND_NOT_PROVEN)
     loggedAssert(
@@ -441,8 +454,8 @@ export class RandomnessBeacon extends classes(Managable, Pausable) implements ar
       ERR_NOT_STALE,
     )
 
-    // the round's other requests keep their full share of its unspent proof fees
-    this._deleteRequest(requestId, request.round, 0)
+    // its share stays with the beacon too: the round's other requests get theirs, no more and no less
+    this._deleteRequest(requestId, request.round, this._unspentProofFee(state))
     emit<RequestEvicted>({
       requestId,
       requesterAppId: request.requesterAppId,
