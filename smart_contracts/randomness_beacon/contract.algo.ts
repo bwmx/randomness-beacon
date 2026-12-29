@@ -61,8 +61,8 @@ import {
   VrfPublicKey,
 } from './types.algo'
 
-/* opcodes vrf_verify needs */
-const VRF_BUDGET: uint64 = 5700
+/* vrf_verify costs 5700; the rest of submitProof after the top-up runs in what is left (about 70 opcodes) */
+const VRF_BUDGET: uint64 = 5800
 /* prepaid per request for submitProof: app call + up to 8 op-up inner calls for vrf_verify + proof fee payment */
 const PROOF_TXNS: uint64 = 10
 /* fulfillRequest: app call + callback inner call + fee payment + box deposit refund */

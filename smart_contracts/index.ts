@@ -40,7 +40,8 @@ async function getDeployers() {
 
 // execute all the deployers
 ;(async () => {
-  const contractName = process.argv.length > 2 ? process.argv[2] : undefined
+  // pnpm forwards a literal `--` to the script
+  const contractName = process.argv.slice(2).find((arg) => arg !== '--')
   const contractDeployers = await getDeployers()
 
   const filteredDeployers = contractName
