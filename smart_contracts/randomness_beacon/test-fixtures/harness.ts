@@ -4,14 +4,38 @@ import { Address } from 'algosdk'
 import { RandomnessBeaconFactory } from '../../artifacts/randomness_beacon/RandomnessBeaconClient'
 import { LoadCallerFactory } from '../../artifacts/randomness_beacon/test-fixtures/LoadCallerClient'
 
-/** Shared by the load tests and the benchmark: a fresh beacon and helpers to put many requests on one round. */
+/** getCosts().fees splits into the round prover's share and the request fulfiller's share (1,000 µALGO min fee). */
+export const PROOF_FEE = 10_000n
+export const FULFILL_FEE = 4_000n
 
 export const SEND = { populateAppCallResources: true, coverAppCallInnerTransactionFees: true, suppressLog: true }
 /** Requests per requestMany call: its app, round box and request boxes must fit 8 resource references. */
 const REQUESTS_PER_CALL = 4
 
+/**
+ * A failed call's message and its causes. When an inner app call fails, algokit looks its failing pc up in the outer
+ * app's program; if that pc has an error message there, algokit reports it instead and keeps the original as cause.
+ */
+export const errorText = (err: unknown): string =>
+  err instanceof Error ? `${err.message}\n${errorText((err as { cause?: unknown }).cause)}` : ''
+/** Resolves with a call's error text, so an inner app's ARC-65 error can be matched whatever algokit reports. */
+export const failure = (call: Promise<unknown>) => call.then(() => 'call succeeded', errorText)
+
+/** Dev-mode LocalNet makes one block per transaction: ticks until `round` is committed. Returns the last round. */
+export async function advanceTo(algorand: AlgorandClient, sender: Address, round: bigint) {
+  const lastRound = async () => (await algorand.client.algod.status().do()).lastRound
+  let last = await lastRound()
+  while (last < round) {
+    const note = `tick-${last}`
+    await algorand.send.payment({ sender, receiver: sender, amount: algos(0), note, suppressLog: true })
+    last = await lastRound()
+  }
+  return last
+}
+
 type BeaconOptions = { capacity?: bigint; maxFutureRounds?: bigint; staleTimeout?: bigint; updatable?: boolean }
 
+/** Shared by the load tests and the benchmark: a fresh beacon and helpers to put many requests on one round. */
 export async function createLoadSetup(algorand: AlgorandClient, sender: Address, options: BeaconOptions = {}) {
   const { capacity = 128n, maxFutureRounds = 1000n, staleTimeout = 1000n, updatable = false } = options
   const keys = keyPairFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i))
@@ -65,20 +89,11 @@ export async function createLoadSetup(algorand: AlgorandClient, sender: Address,
     }
   }
 
-  /** Dev-mode LocalNet makes one block per transaction: ticks until `round` is committed. */
-  async function advanceTo(round: bigint) {
-    let last = await lastRound()
-    while (last < round) {
-      const note = `load-tick-${last}`
-      await algorand.send.payment({ sender, receiver: sender, amount: algos(0), note, suppressLog: true })
-      last = await lastRound()
-    }
-    return last
-  }
+  const advance = (round: bigint) => advanceTo(algorand, sender, round)
 
   /** submitProof parameters landing in the next block. */
   async function proofCall(round: bigint) {
-    const last = await advanceTo(round)
+    const last = await advance(round)
     const { block } = await algod.block(round).headerOnly(true).do()
     return {
       args: { round, proof: prove(keys.secretKey, block.header.seed).proof },
@@ -91,6 +106,6 @@ export async function createLoadSetup(algorand: AlgorandClient, sender: Address,
   const pendingIds = async () =>
     [...(await beacon.state.box.requests.getMap()).keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 
-  return { algorand, beacon, keys, costs, newCaller, requestOn, advanceTo, lastRound, proofCall, pendingIds }
+  return { algorand, beacon, keys, costs, newCaller, requestOn, advanceTo: advance, lastRound, proofCall, pendingIds }
 }
 export type LoadSetup = Awaited<ReturnType<typeof createLoadSetup>>

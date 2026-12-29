@@ -67,6 +67,8 @@ export type FulfillRandomnessFunction = (
   requesterAddress: arc4.Address,
   /* randomness derived from the round's vrf output and this request */
   output: Randomness,
+  /* microALGO the beacon pays the requester app right after this call: the box deposit and any unspent proof fee */
+  refund: uint64,
 ) => void
 
 /**
@@ -118,9 +120,9 @@ export type RandomnessRequest = {
 export type RoundState = {
   /* number of requests still waiting on this round */
   pending: uint64
-  /* proof fees its requests prepaid (fixed once proven) */
+  /* proof fees its requests prepaid; once proven, less what each settled request took of the unspent part */
   proofFees: uint64
-  /* what the prover was paid, 0 until proven; requests are refunded the rest pro rata on fulfillment */
+  /* what the prover was paid, 0 until proven; its requests split the rest */
   proofCost: uint64
   /* the verified VRF output of the round's block seed, all zero until proven */
   output: VrfOutput
@@ -235,7 +237,12 @@ export type RequestEvicted = {
 export class RandomnessBeaconRequesterStub extends Contract implements IRandomnessBeaconRequester {
   @abimethod()
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  public fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: Randomness): void {
+  public fulfillRandomness(
+    requestId: uint64,
+    requesterAddress: arc4.Address,
+    output: Randomness,
+    refund: uint64,
+  ): void {
     loggedErr(ERR_NOT_IMPLEMENTED)
   }
 }

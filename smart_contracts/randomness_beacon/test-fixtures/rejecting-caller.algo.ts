@@ -10,8 +10,13 @@ export class RejectingCaller extends ExampleCaller {
     this.rejectCallback.value = reject
   }
 
-  public override fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: Randomness): void {
-    super.fulfillRandomness(requestId, requesterAddress, output)
+  public override fulfillRandomness(
+    requestId: uint64,
+    requesterAddress: arc4.Address,
+    output: Randomness,
+    refund: uint64,
+  ): void {
+    super.fulfillRandomness(requestId, requesterAddress, output, refund)
     loggedAssert(!this.rejectCallback.value, 'TestCallbackRejected')
   }
 }

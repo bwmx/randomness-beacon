@@ -8,15 +8,33 @@ import { ExampleCallerFactory } from '../artifacts/randomness_beacon/contracts/E
 import { RandomnessBeaconFactory } from '../artifacts/randomness_beacon/RandomnessBeaconClient'
 import { RejectingCallerFactory } from '../artifacts/randomness_beacon/test-fixtures/RejectingCallerClient'
 import { algodProxy, daemons } from './test-fixtures/daemon'
-
-/** getCosts().fees splits into the round prover's share and the request fulfiller's share (1,000 µALGO min fee). */
-const PROOF_FEE = 10_000n
-const FULFILL_FEE = 4_000n
+import { advanceTo, failure, FULFILL_FEE, PROOF_FEE } from './test-fixtures/harness'
 
 describe('RandomnessBeacon on LocalNet', () => {
   const localnet = algorandFixture()
   beforeAll(initVrf)
   beforeEach(localnet.newScope)
+
+  /** Gives an app exactly its minimum balance. */
+  const fund = (receiver: Address) =>
+    localnet.algorand.send.payment({ sender: localnet.context.testAccount, receiver, amount: algos(0.1) })
+
+  async function newCaller({ beacon }: { beacon: { appId: bigint } }) {
+    const { appClient } = await localnet.algorand.client
+      .getTypedAppFactory(ExampleCallerFactory, { defaultSender: localnet.context.testAccount.addr })
+      .send.create.createApplication({ args: { beaconApp: beacon.appId } })
+    await fund(appClient.appAddress)
+    return appClient
+  }
+
+  /** An ExampleCaller whose callback fails until told otherwise. */
+  async function newRejectingCaller({ beacon }: { beacon: { appId: bigint } }) {
+    const { appClient } = await localnet.algorand.client
+      .getTypedAppFactory(RejectingCallerFactory, { defaultSender: localnet.context.testAccount.addr })
+      .send.create.createApplication({ args: { beaconApp: beacon.appId } })
+    await fund(appClient.appAddress)
+    return appClient
+  }
 
   async function deploy(timeout = 1000n, capacity = 5n, maxFutureRounds = 100n) {
     const { algorand, testAccount } = localnet.context
@@ -31,13 +49,8 @@ describe('RandomnessBeacon on LocalNet', () => {
       onSchemaBreak: 'append',
       createParams: { method: 'createApplication', args: [keys.publicKey, capacity, maxFutureRounds, timeout] },
     })
-    const { appClient: caller } = await algorand.client
-      .getTypedAppFactory(ExampleCallerFactory, { defaultSender: testAccount.addr })
-      .send.create.createApplication({ args: { beaconApp: beacon.appId } })
-    for (const receiver of [beacon.appAddress, caller.appAddress]) {
-      await algorand.send.payment({ sender: testAccount, receiver, amount: algos(0.1) })
-    }
-    return { beacon, caller, keys, costs: await beacon.getCosts() }
+    await fund(beacon.appAddress)
+    return { beacon, caller: await newCaller({ beacon }), keys, costs: await beacon.getCosts() }
   }
   type Setup = Awaited<ReturnType<typeof deploy>>
 
@@ -58,15 +71,6 @@ describe('RandomnessBeacon on LocalNet', () => {
       maxFee: algos(0.004),
     })
     return result.return!
-  }
-
-  async function newCaller(setup: Setup) {
-    const { algorand, testAccount } = localnet.context
-    const { appClient } = await algorand.client
-      .getTypedAppFactory(ExampleCallerFactory, { defaultSender: testAccount.addr })
-      .send.create.createApplication({ args: { beaconApp: setup.beacon.appId } })
-    await algorand.send.payment({ sender: testAccount, receiver: appClient.appAddress, amount: algos(0.1) })
-    return appClient
   }
 
   /** Creates one request per caller in a single group, so they all target the same (next) round. */
@@ -94,21 +98,8 @@ describe('RandomnessBeacon on LocalNet', () => {
     return { ids, round: (await setup.beacon.state.box.requests.value(ids[0]))!.round }
   }
 
-  async function advancePast(round: bigint) {
-    const { algorand, testAccount, algod } = localnet.context
-    let lastRound = (await algod.status().do()).lastRound
-    while (lastRound <= round) {
-      await algorand.send.payment({
-        sender: testAccount,
-        receiver: testAccount.addr,
-        amount: algos(0),
-        note: `beacon-test-tick-${lastRound}`,
-        suppressLog: true,
-      })
-      lastRound = (await algod.status().do()).lastRound
-    }
-    return lastRound
-  }
+  /** Ticks until the round after `round` is committed. */
+  const advancePast = (round: bigint) => advanceTo(localnet.algorand, localnet.context.testAccount.addr, round + 1n)
 
   async function seed(round: bigint) {
     return (await localnet.context.algod.block(round).do()).block.header.seed
@@ -165,16 +156,6 @@ describe('RandomnessBeacon on LocalNet', () => {
     )
   }
 
-  /**
-   * A failed call's message and its causes. When an inner app call fails, algokit looks its failing pc up in the outer
-   * app's program; if that pc has an error message there, algokit reports it instead and keeps the original as cause.
-   */
-  function errorText(err: unknown): string {
-    return err instanceof Error ? `${err.message}\n${errorText((err as { cause?: unknown }).cause)}` : ''
-  }
-  /** Resolves with a call's error text, so an inner app's ARC-65 error can be matched whatever algokit reports. */
-  const failure = (call: Promise<unknown>) => call.then(() => 'call succeeded', errorText)
-
   test('restricts administration while allowing proof relaying through pause and manager renunciation', async () => {
     const setup = await deploy()
     const { beacon, caller, keys, costs } = setup
@@ -205,10 +186,7 @@ describe('RandomnessBeacon on LocalNet', () => {
     const [id, round] = await request(setup, testAccount.addr)
     await beacon.send.pause({ sender: next, args: [] })
     expect(await beacon.state.global.paused()).toBe(true)
-    const { appClient: other } = await algorand.client
-      .getTypedAppFactory(ExampleCallerFactory, { defaultSender: testAccount.addr })
-      .send.create.createApplication({ args: { beaconApp: beacon.appId } })
-    await algorand.send.payment({ sender: testAccount, receiver: other.appAddress, amount: algos(0.1) })
+    const other = await newCaller(setup)
     await expect(failure(request({ ...setup, caller: other }, testAccount.addr))).resolves.toMatch(/ERR:Paused/)
     await expect(fulfill(setup, id, { sender: relayer })).rejects.toThrow(/ERR:RoundNotProven/)
     await advancePast(round)
@@ -317,18 +295,12 @@ describe('RandomnessBeacon on LocalNet', () => {
     const setup = await deploy(20n, 5n)
     const { algorand, testAccount, generateAccount } = localnet.context
     const manager = await generateAccount({ initialFunds: algos(0.19) })
-    const { appClient: rejecting } = await algorand.client
-      .getTypedAppFactory(RejectingCallerFactory, { defaultSender: testAccount.addr })
-      .send.create.createApplication({ args: { beaconApp: setup.beacon.appId } })
-    await algorand.send.payment({ sender: testAccount, receiver: rejecting.appAddress, amount: algos(0.1) })
+    const rejecting = await newRejectingCaller(setup)
     const batchCallers: (typeof setup.caller)[] = []
     for (let i = 0; i < 4; i += 1) {
-      const { appClient } = await algorand.client
-        .getTypedAppFactory(ExampleCallerFactory, { defaultSender: testAccount.addr })
-        .send.create.createApplication({ args: { beaconApp: setup.beacon.appId } })
-      await algorand.send.payment({ sender: testAccount, receiver: appClient.appAddress, amount: algos(0.1) })
-      await request({ ...setup, caller: appClient }, testAccount.addr)
-      batchCallers.push(appClient)
+      const caller = await newCaller(setup)
+      await request({ ...setup, caller }, testAccount.addr)
+      batchCallers.push(caller)
     }
     const [id, round] = await request({ ...setup, caller: rejecting }, testAccount.addr)
     await expect(failure(request(setup, testAccount.addr))).resolves.toMatch(/ERR:CapacityExhausted/)
@@ -361,11 +333,14 @@ describe('RandomnessBeacon on LocalNet', () => {
       expect(await rejecting.state.global.totalFulfilled()).toBe(0n)
       expect(await rejecting.state.global.requestId()).toBe(id)
       expect(await setup.beacon.state.global.totalPendingRequests()).toBe(1n)
-      // The rejected callback does not hold back its round's proof (or its proof fee).
+      // The rejected callback does not hold back its round's proof (or its proof fee). The daemon logs the failure from
+      // a simulation, so that proof may still be on its way.
+      await expect
+        .poll(async () => (await algorand.account.getInformation(setup.beacon.appAddress)).balance.microAlgo, {
+          timeout: 15_000,
+        })
+        .toBe(before.balance.microAlgo - 4n * (setup.costs.fees + setup.costs.boxMbr) - PROOF_FEE)
       expect((await setup.beacon.state.box.rounds.value(round))?.pending).toBe(1n)
-      expect((await algorand.account.getInformation(setup.beacon.appAddress)).balance.microAlgo).toBe(
-        before.balance.microAlgo - 4n * (setup.costs.fees + setup.costs.boxMbr) - PROOF_FEE,
-      )
       expect((await algorand.account.getInformation(rejecting.appAddress)).balance.microAlgo).toBe(callerBalance)
       // A proof grouped with one fulfillment borrows its budget, needing 7 op-ups instead of 8: it cost 9,000 of the
       // 10,000 prepaid, and the request got the difference back with its deposit.
@@ -642,6 +617,14 @@ describe('RandomnessBeacon on LocalNet', () => {
       expect((await algorand.account.getInformation(caller.appAddress)).balance.microAlgo).toBe(
         100_000n + setup.costs.boxMbr + PROOF_FEE / 2n,
       )
+      // The app was told the exact refund, so claiming leaves nothing behind.
+      expect(await caller.state.global.refund()).toBe(setup.costs.boxMbr + PROOF_FEE / 2n)
+      await caller.send.claim({
+        args: { receiver: testAccount.addr.toString() },
+        coverAppCallInnerTransactionFees: true,
+        maxFee: algos(0.002),
+      })
+      expect((await algorand.account.getInformation(caller.appAddress)).balance.microAlgo).toBe(100_000n)
     }
   })
 
@@ -649,10 +632,7 @@ describe('RandomnessBeacon on LocalNet', () => {
     const setup = await deploy(5n, 2n)
     const { algorand, testAccount, generateAccount } = localnet.context
     const evictor = await generateAccount({ initialFunds: algos(1) })
-    const { appClient: rejecting } = await algorand.client
-      .getTypedAppFactory(RejectingCallerFactory, { defaultSender: testAccount.addr })
-      .send.create.createApplication({ args: { beaconApp: setup.beacon.appId } })
-    await algorand.send.payment({ sender: testAccount, receiver: rejecting.appAddress, amount: algos(0.1) })
+    const rejecting = await newRejectingCaller(setup)
     const other = await newCaller(setup)
     const {
       ids: [id, goodId],
@@ -711,7 +691,7 @@ describe('RandomnessBeacon on LocalNet', () => {
       output: new Uint8Array(64),
     })
     expect(await setup.caller.state.global.requestId()).toBe(id)
-    expect(await setup.caller.state.global.refund()).toBe(setup.costs.boxMbr)
+    expect(await setup.caller.state.global.refund()).toBe(0n)
     await expect(request(setup, localnet.context.testAccount.addr)).rejects.toThrow(/ERR:PreviousRequestUnclaimed/)
   })
 
@@ -720,7 +700,7 @@ describe('RandomnessBeacon on LocalNet', () => {
     const { testAccount, algorand } = localnet.context
     await expect(
       setup.caller.send.fulfillRandomness({
-        args: { requestId: 1n, requesterAddress: testAccount.addr.toString(), output: new Uint8Array(32) },
+        args: { requestId: 1n, requesterAddress: testAccount.addr.toString(), output: new Uint8Array(32), refund: 1n },
       }),
     ).rejects.toThrow(/ERR:UnauthorizedCallback/)
     const misdirected = algorand.createTransaction.payment({

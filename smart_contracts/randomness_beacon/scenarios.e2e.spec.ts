@@ -5,15 +5,7 @@ import { secretKeyToMnemonic } from 'algosdk'
 import { beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { RandomnessBeaconFactory } from '../artifacts/randomness_beacon/RandomnessBeaconClient'
 import { algodProxy, daemons } from './test-fixtures/daemon'
-import { createLoadSetup, LoadSetup, SEND } from './test-fixtures/harness'
-
-const PROOF_FEE = 10_000n
-const FULFILL_FEE = 4_000n
-
-/** Resolves with a call's error text and its causes, so an inner app's ARC-65 error matches whatever algokit reports. */
-const errorText = (err: unknown): string =>
-  err instanceof Error ? `${err.message}\n${errorText((err as { cause?: unknown }).cause)}` : ''
-const failure = (call: Promise<unknown>) => call.then(() => 'call succeeded', errorText)
+import { createLoadSetup, errorText, failure, FULFILL_FEE, LoadSetup, PROOF_FEE, SEND } from './test-fixtures/harness'
 
 describe('RandomnessBeacon edge cases and load on LocalNet', () => {
   const localnet = algorandFixture({ testAccountFunding: algos(50) })
@@ -219,13 +211,11 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     expect(new Set(completed).size).toBe(128)
     expect(completed).toHaveLength(128)
     expect(logs.filter((log) => log.level >= 50)).toEqual([])
-    // A proof grouped with 15 fulfillments needs no op-ups, so it cost 2 fees; the rest went back pro rata.
-    const unspent = (PROOF_FEE * (128n * PROOF_FEE - 2_000n)) / (128n * PROOF_FEE)
-    for (const caller of callers) {
-      expect(await balance(caller.appAddress)).toBe(100_000n + 64n * (costs.boxMbr + unspent))
-    }
-    // Only its initial funding and the rounding dust of the pro rata shares are left.
-    expect(await balance(beacon.appAddress)).toBe(100_000n + 128n * (PROOF_FEE - unspent) - 2_000n)
+    // A proof grouped with 15 fulfillments needs no op-ups, so it cost 2 fees. The requests share the rest to the last
+    // microALGO, though it does not divide evenly.
+    const received = await Promise.all(callers.map(async (caller) => (await balance(caller.appAddress)) - 100_000n))
+    expect(received[0] + received[1]).toBe(128n * (costs.boxMbr + PROOF_FEE) - 2_000n)
+    expect(await balance(beacon.appAddress)).toBe(100_000n)
   }, 60_000)
 
   test('requesters whose callbacks always fail do not stop a daemon from serving the rest of the round', async () => {
@@ -271,7 +261,7 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     }
     expect(await setup.beacon.state.global.totalPendingRequests()).toBe(0n)
     expect(await setup.beacon.state.global.totalProofs()).toBe(2n)
-    expect(await balance(setup.beacon.appAddress)).toBeLessThan(100_100n)
+    expect(await balance(setup.beacon.appAddress)).toBe(100_000n)
   }, 60_000)
 
   test('a callback too heavy to share a proof group is still delivered', async () => {
@@ -350,8 +340,8 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     }
     expect(await setup.beacon.state.global.totalPendingRequests()).toBe(0n)
     expect(await setup.beacon.state.global.totalProofs()).toBe(4n)
-    // Nothing was paid for twice: the beacon keeps only its own minimum balance and rounding dust.
-    expect(await balance(setup.beacon.appAddress)).toBeLessThan(100_100n)
+    // Nothing was paid for twice: the beacon keeps only its own minimum balance.
+    expect(await balance(setup.beacon.appAddress)).toBe(100_000n)
   }
 
   test.each(['slow', 'busy', 'silent', 'dropped', 'answer lost'] as const)(
