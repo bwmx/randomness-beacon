@@ -43,7 +43,7 @@
     "@algorandfoundation/puya-ts": "^1.0.1",
     "@rollup/plugin-typescript": "^12.1.2",
     "@tsconfig/node22": "^22.0.0",
-    "@types/node": "^24.6.2",
+    "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "4.1.11",
     "dotenv": "^16.4.7",
     "oxfmt": "0.71.0",
