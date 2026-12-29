@@ -1,7 +1,8 @@
-import { algos, microAlgos } from '@algorandfoundation/algokit-utils'
+import { algos, microAlgos, prepareGroupForSending } from '@algorandfoundation/algokit-utils'
 import { algorandFixture } from '@algorandfoundation/algokit-utils/testing'
 import { init as initVrf } from '@bwmx/algorand-vrf-utils-ts'
-import { secretKeyToMnemonic } from 'algosdk'
+import { encodeUint64, secretKeyToMnemonic } from 'algosdk'
+import { createHash } from 'node:crypto'
 import { beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { RandomnessBeaconFactory } from '../artifacts/randomness_beacon/RandomnessBeaconClient'
 import { algodProxy, daemons } from './test-fixtures/daemon'
@@ -59,7 +60,7 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
     const requestAt = async (offset: bigint, payment = price) =>
       failure(
         caller.send.requestMany({
-          args: { round: (await setup.lastRound()) + 1n + offset, count: 1, payment },
+          args: { round: (await setup.lastRound()) + 1n + offset, count: 1, payment, nonce: 0n },
           maxFee: algos(0.003),
           ...SEND,
         }),
@@ -78,6 +79,7 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
             args: {
               requesterAddress: testAccount.addr.toString(),
               round: (await setup.lastRound()) + 5n,
+              nonce: 0n,
               costsPayment: algorand.createTransaction.payment({
                 sender: testAccount.addr,
                 receiver,
@@ -89,6 +91,51 @@ describe('RandomnessBeacon edge cases and load on LocalNet', () => {
       )
     await expect(direct(beacon.appAddress)).resolves.toContain('ERR:CallerNotApp')
     expect(await beacon.state.global.totalPendingRequests()).toBe(2n)
+  })
+
+  test('requests built from the same state all land, whatever order they arrive in', async () => {
+    const setup = await setupWith()
+    const { beacon, costs } = setup
+    const { testAccount, algorand, algod } = localnet.context
+    const callers = [await setup.newCaller(3), await setup.newCaller(1)]
+    const round = (await setup.lastRound()) + 20n
+    const payment = costs.fees + costs.boxMbr
+    const build = async (caller: (typeof callers)[number], nonce: bigint) => {
+      const maxFee = algos(0.003)
+      const call = await caller.params.requestMany({ args: { round, count: 1, payment, nonce }, maxFee })
+      const { atc } = await (await algorand.newGroup().addAppCallMethodCall(call)).build()
+      const context = { maxFees: new Map([[0, maxFee]]), suggestedParams: await algorand.getSuggestedParams() }
+      return prepareGroupForSending(atc, algod, SEND, context) // resolves the box references now
+    }
+    const [first, second, third, other] = [
+      await build(callers[0], 0n),
+      await build(callers[0], 1n),
+      await build(callers[0], 2n ** 64n - 1n),
+      await build(callers[1], 0n),
+    ]
+    for (const group of [third, other, first, second]) await group.execute(algod, 4)
+
+    const idOf = (appId: bigint, nonce: bigint) =>
+      createHash('sha256')
+        .update(encodeUint64(appId))
+        .update(testAccount.addr.publicKey)
+        .update(encodeUint64(round))
+        .update(encodeUint64(nonce))
+        .digest()
+        .readBigUInt64BE(0)
+    const expected = [0n, 1n, 2n ** 64n - 1n].map((nonce) => idOf(callers[0].appId, nonce))
+    expected.push(idOf(callers[1].appId, 0n))
+    expect(new Set(await setup.pendingIds())).toEqual(new Set(expected))
+
+    const repeated = callers[0].send.requestMany({
+      args: { round, count: 1, payment, nonce: 1n },
+      maxFee: algos(0.003),
+      note: 'repeated',
+      ...SEND,
+    })
+    await expect(failure(repeated)).resolves.toContain('ERR:DuplicateRequest')
+    expect(await beacon.state.global.totalPendingRequests()).toBe(4n)
+    expect(await beacon.state.global.totalRequests()).toBe(4n)
   })
 
   test('the app is deleted only by its manager, once nothing is pending, returning every microALGO', async () => {
