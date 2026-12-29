@@ -70,15 +70,16 @@ requester app that covers all four steps:
 2. **Receive.** Implement the callback. Check the caller and the request before using the output:
 
    ```ts
-   public fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: bytes<32>): void {
+   public fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: bytes<32>, refund: uint64): void {
      loggedAssert(Global.callerApplicationId === this.beaconApp.value.id, 'UnauthorizedCallback')
-     // Check requestId and requesterAddress against your own pending request, then store the output.
+     // Check requestId and requesterAddress against your own pending request, then store the output and the refund.
    }
    ```
 
 3. **Expire.** If the round is never proven, call `cancelRequest(requestId)` from your app once `staleRequestTimeout`
    rounds have passed. It returns the full refund amount. Only your app can cancel, so let anyone trigger your method.
-4. **Refund.** The beacon pays refunds to your app. Let users claim them separately, never inside the callback.
+4. **Refund.** The beacon pays refunds to your app. Let users claim them separately, never inside the callback. The
+   callback's `refund` is the exact amount, paid right after it returns: `boxMbr` plus any unspent proof fee.
 
 What to get right:
 

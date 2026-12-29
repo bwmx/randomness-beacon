@@ -21,6 +21,7 @@ export class ExampleCaller extends Contract implements IRandomnessBeaconRequeste
   output = GlobalState<Randomness>({ key: 'output' })
   requestId = GlobalState<uint64>({ key: 'requestId', initialValue: 0 })
   requester = GlobalState<arc4.Address>({ key: 'requester' })
+  /* what the beacon refunded for the settled request, until it is claimed */
   refund = GlobalState<uint64>({ key: 'refund', initialValue: 0 })
 
   @abimethod({ onCreate: 'require' })
@@ -61,16 +62,21 @@ export class ExampleCaller extends Contract implements IRandomnessBeaconRequeste
     })
     this.requestId.value = request.returnValue
     this.requester.value = new arc4.Address(Txn.sender)
-    this.refund.value = costs.boxMbr
     return [request.returnValue, targetRound]
   }
 
-  public fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: Randomness): void {
+  public fulfillRandomness(
+    requestId: uint64,
+    requesterAddress: arc4.Address,
+    output: Randomness,
+    refund: uint64,
+  ): void {
     loggedAssert(Global.callerApplicationId === this.beaconApp.value.id, 'UnauthorizedCallback')
     loggedAssert(this.requestId.value !== 0 && requestId === this.requestId.value, 'UnknownRequest')
     loggedAssert(requesterAddress.native === this.requester.value.native, 'RequesterMismatch')
     this.output.value = output
     this.totalFulfilled.value += 1
+    this.refund.value = refund // paid right after this call
     this.requestId.value = 0
   }
 

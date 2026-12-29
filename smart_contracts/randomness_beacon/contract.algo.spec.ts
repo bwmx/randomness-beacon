@@ -303,6 +303,7 @@ describe('RandomnessBeacon contract', () => {
       const output = itxnContext.appArgs(3) as unknown as Randomness
       // set the output in the requester contract
       exampleCallerContract.output.value = output
+      exampleCallerContract.refund.value = arc4.decodeArc4<uint64>(itxnContext.appArgs(4))
       // increment total fulfilled
       exampleCallerContract.totalFulfilled.value += 1
     })
@@ -339,6 +340,8 @@ describe('RandomnessBeacon contract', () => {
       .digest()
     expect(exampleCallerContract.totalFulfilled.value).toEqual(1)
     expect(exampleCallerContract.output.value).toStrictEqual(Bytes(expected))
+    // the deposit, and the 8,000 of the prepaid 10,000 that the proof did not cost
+    expect(BigInt(exampleCallerContract.refund.value)).toBe(92_200n)
     expect(beaconContract.requests(requestId).exists).toBe(false)
     expect(beaconContract.rounds(round).exists).toBe(false)
   })
@@ -429,17 +432,22 @@ describe('RandomnessBeacon contract', () => {
     }
     example.requestId.value = 7
     example.requester.value = new arc4.Address(requester)
-    example.refund.value = 37_700
     const output = Bytes(new Uint8Array(32)) as Randomness
     ctx.ledger.patchGlobalData({ callerApplicationId: 0 })
-    expect(() => example.fulfillRandomness(7, new arc4.Address(requester), output)).toThrow(/ERR:UnauthorizedCallback/)
+    expect(() => example.fulfillRandomness(7, new arc4.Address(requester), output, 37_700)).toThrow(
+      /ERR:UnauthorizedCallback/,
+    )
     ctx.ledger.patchGlobalData({ callerApplicationId: beaconApp.id })
-    expect(() => example.fulfillRandomness(8, new arc4.Address(requester), output)).toThrow(/ERR:UnknownRequest/)
-    expect(() => example.fulfillRandomness(7, new arc4.Address(ctx.any.account()), output)).toThrow(
+    expect(() => example.fulfillRandomness(8, new arc4.Address(requester), output, 37_700)).toThrow(
+      /ERR:UnknownRequest/,
+    )
+    expect(() => example.fulfillRandomness(7, new arc4.Address(ctx.any.account()), output, 37_700)).toThrow(
       /ERR:RequesterMismatch/,
     )
-    example.fulfillRandomness(7, new arc4.Address(requester), output)
-    expect(() => example.fulfillRandomness(7, new arc4.Address(requester), output)).toThrow(/ERR:UnknownRequest/)
+    example.fulfillRandomness(7, new arc4.Address(requester), output, 37_700)
+    expect(() => example.fulfillRandomness(7, new arc4.Address(requester), output, 37_700)).toThrow(
+      /ERR:UnknownRequest/,
+    )
     expect(BigInt(example.refund.value)).toBe(37_700n)
   })
 })

@@ -61,7 +61,7 @@ export class LoadCaller extends Contract implements IRandomnessBeaconRequester {
     while (Global.opcodeBudget > remaining) {}
   }
 
-  fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: Randomness): void {
+  fulfillRandomness(requestId: uint64, requesterAddress: arc4.Address, output: Randomness, _refund: uint64): void {
     loggedAssert(Global.callerApplicationId === this.beaconApp.value.id, 'UnauthorizedCallback')
     loggedAssert(!this.rejectCallback.value, 'TestCallbackRejected')
     let digest = output
