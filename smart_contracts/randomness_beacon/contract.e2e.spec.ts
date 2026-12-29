@@ -852,6 +852,7 @@ describe('RandomnessBeacon on LocalNet', () => {
       maxFee: algos(0.002),
     })
     const [nextId] = await request(setup, testAccount.addr)
-    expect(nextId).toBe(id + 1n)
+    expect(nextId).not.toBe(id)
+    expect(await setup.caller.state.global.requestId()).toBe(nextId)
   })
 })

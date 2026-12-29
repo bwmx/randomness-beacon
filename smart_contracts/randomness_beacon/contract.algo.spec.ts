@@ -106,10 +106,9 @@ describe('RandomnessBeacon contract', () => {
       // calc fees paid = total - boxCost
       const feesPaid: uint64 = costsPayment.amount - boxMbr
 
-      // get next available request id
-      const requestId: uint64 = beaconContract.nextRequestId.value
-      // inc current requestId
-      beaconContract.nextRequestId.value += 1
+      // stands in for the hash createRequest derives; the e2e tests check the real one
+      beaconContract.totalRequests.value += 1
+      const requestId: uint64 = beaconContract.totalRequests.value
 
       const request: RandomnessRequest = {
         createdAt: Global.round,
@@ -152,7 +151,7 @@ describe('RandomnessBeacon contract', () => {
     // check global state is as expected
     expect(beaconContract.manager().native).toStrictEqual(manager)
     expect(beaconContract.publicKey.value).toStrictEqual(publicKey)
-    expect(beaconContract.nextRequestId.value).toStrictEqual(1)
+    expect(beaconContract.totalRequests.value).toStrictEqual(0)
     expect(beaconContract.totalPendingRequests.value).toStrictEqual(0)
     expect(beaconContract.maxPendingRequests.value).toStrictEqual(10)
     expect(beaconContract.maxFutureRounds.value).toStrictEqual(100)
